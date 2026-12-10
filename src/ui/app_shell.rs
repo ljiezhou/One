@@ -1,0 +1,1332 @@
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crossbeam_channel::{Receiver, Sender, bounded};
+use gpui::{
+    App, Context, CursorStyle, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions,
+    SharedString, Subscription, Window, div, prelude::*, px,
+};
+
+use crate::config::{AppConfig, persistence};
+use crate::model::{
+    NavDirection, Pane, PaneId, ProjectId, SessionId, SplitDirection, SplitId, SplitNode,
+    TerminalId, TerminalStatus, TerminalTab, WorkspaceData,
+};
+use crate::services::git;
+use crate::terminal::{TerminalView, TerminalViewEvent};
+use crate::ui::rename_input::{RenameInput, RenameInputEvent};
+use crate::ui::theme::Theme;
+
+#[derive(Clone, Debug)]
+pub(crate) enum DragState {
+    Sidebar {
+        start_x: f32,
+        start_width: f32,
+    },
+    Split {
+        split_id: SplitId,
+        direction: SplitDirection,
+        start_pos: f32,
+        start_ratio: f32,
+        container_extent: f32,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RuntimeTerminalMeta {
+    pub status: TerminalStatus,
+    pub fg_process: Option<String>,
+}
+
+impl Default for RuntimeTerminalMeta {
+    fn default() -> Self {
+        Self {
+            status: TerminalStatus::Idle,
+            fg_process: None,
+        }
+    }
+}
+
+pub struct AppShell {
+    pub(crate) data: WorkspaceData,
+    pub(crate) config: AppConfig,
+    pub(crate) theme: Theme,
+    pub(crate) terminals: HashMap<TerminalId, Entity<TerminalView>>,
+    pub(crate) terminal_subs: HashMap<TerminalId, Subscription>,
+    pub(crate) terminal_meta: HashMap<TerminalId, RuntimeTerminalMeta>,
+    pub(crate) git_branches: HashMap<ProjectId, Option<String>>,
+    pub(crate) rename_input: Option<Entity<RenameInput>>,
+    pub(crate) rename_sub: Option<Subscription>,
+    pub(crate) drag_state: Option<DragState>,
+    pub(crate) last_window_size: (f32, f32),
+    pub(crate) ui_wakeup_tx: Sender<TerminalId>,
+    pub(crate) dirty_persistence: bool,
+    focus_handle: FocusHandle,
+}
+
+impl Drop for AppShell {
+    fn drop(&mut self) {
+        let _ = persistence::save_workspace(&self.data);
+    }
+}
+
+impl Focusable for AppShell {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl AppShell {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut data = persistence::load_workspace();
+        let mut config = AppConfig::default();
+        config.font_size = data.font_size.clamp(9.0, 28.0);
+        data.font_size = config.font_size;
+
+        let (ui_wakeup_tx, ui_wakeup_rx) = bounded::<TerminalId>(512);
+        let theme = Theme::default();
+        let focus_handle = cx.focus_handle();
+
+        let mut git_branches = HashMap::new();
+        for p in &data.projects {
+            git_branches.insert(p.id, git::detect_git_branch(&p.root_path));
+        }
+
+        let mut shell = Self {
+            data,
+            config,
+            theme,
+            terminals: HashMap::new(),
+            terminal_subs: HashMap::new(),
+            terminal_meta: HashMap::new(),
+            git_branches,
+            rename_input: None,
+            rename_sub: None,
+            drag_state: None,
+            last_window_size: (1360.0, 860.0),
+            ui_wakeup_tx,
+            dirty_persistence: false,
+            focus_handle,
+        };
+
+        // Spawn terminals only for the initially active session (lazy startup for instant launch!)
+        shell.ensure_active_session_terminals(window, cx);
+        shell.focus_active_terminal(window, cx);
+        shell.start_background_loops(ui_wakeup_rx, cx);
+
+        shell
+    }
+
+    fn start_background_loops(
+        &mut self,
+        ui_wakeup_rx: Receiver<TerminalId>,
+        cx: &mut Context<Self>,
+    ) {
+        // 1. High-frequency frame-paced wakeup loop (~16ms) for smooth 60-120fps terminal output.
+        // Only repaints terminals currently visible in the active session!
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+
+                let mut woken = HashSet::new();
+                while let Ok(id) = ui_wakeup_rx.try_recv() {
+                    woken.insert(id);
+                }
+                if woken.is_empty() {
+                    continue;
+                }
+
+                let ok = this.update(cx, |shell, cx| {
+                    let visible = shell.visible_terminal_ids();
+                    let mut sidebar_needs_refresh = false;
+                    for id in woken {
+                        if visible.contains(&id) {
+                            if let Some(view) = shell.terminals.get(&id).cloned() {
+                                view.update(cx, |v, cx| v.handle_wakeup(cx));
+                            }
+                        } else {
+                            sidebar_needs_refresh = true;
+                        }
+                    }
+                    if sidebar_needs_refresh {
+                        cx.notify();
+                    }
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // 2. Low-frequency status + git + persistence loop (700ms)
+        cx.spawn(async move |this, cx| {
+            let mut tick_count: u64 = 0;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(700))
+                    .await;
+                tick_count += 1;
+
+                let ok = this.update(cx, |shell, cx| {
+                    let mut ui_changed = false;
+
+                    // Inspect live status, titles, and CWDs of all running terminals
+                    let ids: Vec<TerminalId> = shell.terminals.keys().copied().collect();
+                    for id in ids {
+                        let Some(view) = shell.terminals.get(&id).cloned() else {
+                            continue;
+                        };
+                        let (status, fg_process, osc_title, cwd) = {
+                            let v = view.read(cx);
+                            let (st, fg) = v.inspect_status();
+                            let title = v.latest_title();
+                            let cwd = if tick_count % 3 == 0 {
+                                v.current_cwd()
+                            } else {
+                                None
+                            };
+                            (st, fg, title, cwd)
+                        };
+
+                        let prev = shell.terminal_meta.entry(id).or_default();
+                        if prev.status != status || prev.fg_process != fg_process {
+                            prev.status = status;
+                            prev.fg_process = fg_process.clone();
+                            ui_changed = true;
+                        }
+
+                        // Sync dynamic tab title & CWD into workspace model
+                        for project in &mut shell.data.projects {
+                            for session in &mut project.sessions {
+                                if let Some(tab) = session.layout.find_tab_mut(id) {
+                                    if let Some(new_cwd) = &cwd {
+                                        if &tab.cwd != new_cwd {
+                                            tab.cwd = new_cwd.clone();
+                                            shell.dirty_persistence = true;
+                                        }
+                                    }
+                                    let desired_title = osc_title
+                                        .clone()
+                                        .filter(|t| !t.trim().is_empty())
+                                        .or_else(|| fg_process.clone())
+                                        .or_else(|| {
+                                            tab.cwd
+                                                .file_name()
+                                                .and_then(|s| s.to_str())
+                                                .map(|s| s.to_string())
+                                        });
+                                    if let Some(t) = desired_title {
+                                        let short = truncate_chars(&t, 28);
+                                        if tab.title != short {
+                                            tab.title = short;
+                                            ui_changed = true;
+                                        }
+                                    }
+                                    if status == TerminalStatus::Running {
+                                        session.touch();
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Refresh git branches every ~2.8s (pure file read, zero subprocesses)
+                    if tick_count % 4 == 0 {
+                        for project in &shell.data.projects {
+                            let branch = git::detect_git_branch(&project.root_path);
+                            let entry = shell.git_branches.entry(project.id).or_insert(None);
+                            if *entry != branch {
+                                *entry = branch;
+                                ui_changed = true;
+                            }
+                        }
+                    }
+
+                    if shell.dirty_persistence {
+                        let _ = persistence::save_workspace(&shell.data);
+                        shell.dirty_persistence = false;
+                    }
+
+                    if ui_changed {
+                        cx.notify();
+                    }
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn mark_dirty(&mut self) {
+        self.dirty_persistence = true;
+    }
+
+    pub(crate) fn visible_terminal_ids(&self) -> HashSet<TerminalId> {
+        let mut set = HashSet::new();
+        if let Some((_, session)) = self.data.active_session() {
+            for pane in session.layout.all_panes() {
+                if let Some(tab) = pane.active_tab() {
+                    set.insert(tab.id);
+                }
+            }
+        }
+        set
+    }
+
+    pub(crate) fn ensure_terminal_spawned(
+        &mut self,
+        tab: &TerminalTab,
+        cx: &mut Context<Self>,
+    ) {
+        if self.terminals.contains_key(&tab.id) {
+            return;
+        }
+        let id = tab.id;
+        let cwd = tab.cwd.clone();
+        let scrollback = self.config.scrollback_lines;
+        let font_family = self.config.font_family.clone();
+        let font_size = self.data.font_size;
+        let line_height_mult = self.config.line_height_multiplier;
+        let theme = self.theme.clone();
+        let wakeup_tx = self.ui_wakeup_tx.clone();
+
+        let entity: Entity<TerminalView> = cx.new(|cx| {
+            TerminalView::new(
+                id,
+                cwd,
+                scrollback,
+                font_family,
+                font_size,
+                line_height_mult,
+                theme,
+                wakeup_tx,
+                cx,
+            )
+            .expect("failed to spawn terminal PTY")
+        });
+
+        let sub = cx.subscribe(&entity, |shell, _, event: &TerminalViewEvent, cx| {
+            match event {
+                TerminalViewEvent::Clicked(term_id) => {
+                    shell.on_terminal_clicked(*term_id, cx);
+                }
+            }
+        });
+        self.terminals.insert(id, entity);
+        self.terminal_subs.insert(id, sub);
+        self.terminal_meta.insert(id, RuntimeTerminalMeta::default());
+    }
+
+    pub(crate) fn ensure_active_session_terminals(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tabs_to_spawn: Vec<TerminalTab> = self
+            .data
+            .active_session()
+            .map(|(_, session)| {
+                session
+                    .layout
+                    .all_panes()
+                    .into_iter()
+                    .filter_map(|p| p.active_tab().cloned())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for tab in tabs_to_spawn {
+            self.ensure_terminal_spawned(&tab, cx);
+        }
+    }
+
+    pub(crate) fn focus_active_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, session)) = self.data.active_session() {
+            if let Some(term_id) = session.active_terminal_id() {
+                if let Some(view) = self.terminals.get(&term_id).cloned() {
+                    let fh = view.read(cx).focus_handle(cx);
+                    view.update(cx, |v, cx| {
+                        v.clear_attention();
+                        v.handle_wakeup(cx);
+                    });
+                    window.focus(&fh, cx);
+                }
+            }
+        }
+    }
+
+    fn on_terminal_clicked(&mut self, terminal_id: TerminalId, cx: &mut Context<Self>) {
+        let mut changed = false;
+        if let Some(session) = self.data.active_session_mut() {
+            for pane in session.layout.all_panes() {
+                if pane.tabs.iter().any(|t| t.id == terminal_id) {
+                    if session.focused_pane_id != pane.id {
+                        session.focused_pane_id = pane.id;
+                        changed = true;
+                    }
+                    break;
+                }
+            }
+            session.touch();
+        }
+        if let Some(meta) = self.terminal_meta.get_mut(&terminal_id) {
+            if meta.status == TerminalStatus::Attention {
+                meta.status = TerminalStatus::Idle;
+                changed = true;
+            }
+        }
+        if changed {
+            self.mark_dirty();
+            cx.notify();
+        }
+    }
+
+    // --- Project & Session Operations ---
+
+    pub(crate) fn open_add_project_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: Some(SharedString::from("选择项目文件夹")),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let _ = this.update_in(cx, |shell, window, cx| {
+                    for path in paths {
+                        let (project_id, _) = shell.data.add_or_focus_project(path.clone());
+                        shell
+                            .git_branches
+                            .insert(project_id, git::detect_git_branch(&path));
+                    }
+                    shell.ensure_active_session_terminals(window, cx);
+                    shell.focus_active_terminal(window, cx);
+                    shell.mark_dirty();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn toggle_project_collapse(
+        &mut self,
+        project_id: ProjectId,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(project) = self.data.projects.iter_mut().find(|p| p.id == project_id) {
+            project.collapsed = !project.collapsed;
+            self.mark_dirty();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn create_session(
+        &mut self,
+        project_id: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let new_session_id = self
+            .data
+            .projects
+            .iter_mut()
+            .find(|p| p.id == project_id)
+            .map(|p| p.add_session(None).id);
+
+        if let Some(sid) = new_session_id {
+            self.data.active_session_id = Some(sid);
+            self.ensure_active_session_terminals(window, cx);
+            self.focus_active_terminal(window, cx);
+            self.mark_dirty();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn select_session(
+        &mut self,
+        session_id: SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.data.active_session_id = Some(session_id);
+        if let Some(s) = self.data.find_session_mut(session_id) {
+            s.touch();
+        }
+        self.ensure_active_session_terminals(window, cx);
+        // Flush any output accumulated while session was in background
+        let visible = self.visible_terminal_ids();
+        for id in visible {
+            if let Some(view) = self.terminals.get(&id).cloned() {
+                view.update(cx, |v, cx| v.handle_wakeup(cx));
+            }
+        }
+        self.focus_active_terminal(window, cx);
+        self.mark_dirty();
+        cx.notify();
+    }
+
+    pub(crate) fn start_rename_session(
+        &mut self,
+        session_id: SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let initial = self
+            .data
+            .find_session(session_id)
+            .map(|(_, s)| s.title.clone())
+            .unwrap_or_default();
+        let theme = self.theme.clone();
+        let input = cx.new(|cx| RenameInput::new(session_id, initial, theme, cx));
+        let fh = input.read(cx).focus_handle(cx);
+        let sub = cx.subscribe_in(&input, window, |shell, _, event: &RenameInputEvent, window, cx| {
+            match event {
+                RenameInputEvent::Commit(sid, new_title) => {
+                    if let Some(s) = shell.data.find_session_mut(*sid) {
+                        s.title = new_title.clone();
+                        shell.mark_dirty();
+                    }
+                    shell.rename_input = None;
+                    shell.rename_sub = None;
+                    shell.focus_active_terminal(window, cx);
+                    cx.notify();
+                }
+                RenameInputEvent::Cancel => {
+                    shell.rename_input = None;
+                    shell.rename_sub = None;
+                    shell.focus_active_terminal(window, cx);
+                    cx.notify();
+                }
+            }
+        });
+        self.rename_input = Some(input);
+        self.rename_sub = Some(sub);
+        window.focus(&fh, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn remove_session(
+        &mut self,
+        session_id: SessionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let removed_terms = self.data.remove_session(session_id);
+        for tid in removed_terms {
+            self.terminals.remove(&tid);
+            self.terminal_subs.remove(&tid);
+            self.terminal_meta.remove(&tid);
+        }
+        if self.data.active_session_id.is_none() {
+            if let Some(first_project_id) = self.data.projects.first().map(|p| p.id) {
+                self.create_session(first_project_id, window, cx);
+                return;
+            }
+        }
+        self.ensure_active_session_terminals(window, cx);
+        self.focus_active_terminal(window, cx);
+        self.mark_dirty();
+        cx.notify();
+    }
+
+    pub(crate) fn remove_project(
+        &mut self,
+        project_id: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.data.projects.len() <= 1 {
+            return;
+        }
+        let removed_terms = self.data.remove_project(project_id);
+        for tid in removed_terms {
+            self.terminals.remove(&tid);
+            self.terminal_subs.remove(&tid);
+            self.terminal_meta.remove(&tid);
+        }
+        self.git_branches.remove(&project_id);
+        self.ensure_active_session_terminals(window, cx);
+        self.focus_active_terminal(window, cx);
+        self.mark_dirty();
+        cx.notify();
+    }
+
+    // --- Pane & Tab Operations ---
+
+    fn current_cwd_for_pane(&self, pane_id: PaneId, cx: &App) -> PathBuf {
+        if let Some((project, session)) = self.data.active_session() {
+            if let Some(pane) = session.layout.pane(pane_id) {
+                if let Some(tab) = pane.active_tab() {
+                    if let Some(view) = self.terminals.get(&tab.id) {
+                        if let Some(live_cwd) = view.read(cx).current_cwd() {
+                            return live_cwd;
+                        }
+                    }
+                    return tab.cwd.clone();
+                }
+            }
+            return project.root_path.clone();
+        }
+        dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
+    }
+
+    pub(crate) fn focus_pane(
+        &mut self,
+        pane_id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(session) = self.data.active_session_mut() {
+            session.focused_pane_id = pane_id;
+            session.touch();
+        }
+        self.ensure_active_session_terminals(window, cx);
+        self.focus_active_terminal(window, cx);
+        self.mark_dirty();
+        cx.notify();
+    }
+
+    pub(crate) fn select_tab(
+        &mut self,
+        pane_id: PaneId,
+        tab_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(session) = self.data.active_session_mut() {
+            session.focused_pane_id = pane_id;
+            if let Some(pane) = session.layout.pane_mut(pane_id) {
+                pane.select_tab(tab_idx);
+            }
+            session.touch();
+        }
+        self.ensure_active_session_terminals(window, cx);
+        self.focus_active_terminal(window, cx);
+        self.mark_dirty();
+        cx.notify();
+    }
+
+    pub(crate) fn new_tab_in_pane(
+        &mut self,
+        pane_id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cwd = self.current_cwd_for_pane(pane_id, cx);
+        let title = cwd
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("shell")
+            .to_string();
+        let tab = TerminalTab::new(cwd, title);
+        let tab_clone = tab.clone();
+
+        if let Some(session) = self.data.active_session_mut() {
+            session.focused_pane_id = pane_id;
+            if let Some(pane) = session.layout.pane_mut(pane_id) {
+                pane.add_tab(tab);
+            }
+            session.touch();
+        }
+        self.ensure_terminal_spawned(&tab_clone, cx);
+        self.focus_active_terminal(window, cx);
+        self.mark_dirty();
+        cx.notify();
+    }
+
+    pub(crate) fn split_pane(
+        &mut self,
+        pane_id: PaneId,
+        direction: SplitDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cwd = self.current_cwd_for_pane(pane_id, cx);
+        let title = cwd
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("shell")
+            .to_string();
+        let new_tab = TerminalTab::new(cwd, title);
+        let tab_clone = new_tab.clone();
+        let new_pane = Pane::new(new_tab);
+        let new_pane_id = new_pane.id;
+
+        if let Some(session) = self.data.active_session_mut() {
+            if session.layout.split_pane(pane_id, direction, new_pane) {
+                session.focused_pane_id = new_pane_id;
+                session.touch();
+            }
+        }
+        self.ensure_terminal_spawned(&tab_clone, cx);
+        self.focus_active_terminal(window, cx);
+        self.mark_dirty();
+        cx.notify();
+    }
+
+    pub(crate) fn close_tab(
+        &mut self,
+        pane_id: PaneId,
+        tab_id: TerminalId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut pane_became_empty = false;
+        if let Some(session) = self.data.active_session_mut() {
+            if let Some(pane) = session.layout.pane_mut(pane_id) {
+                pane.remove_tab(tab_id);
+                pane_became_empty = pane.tabs.is_empty();
+            }
+        }
+        self.terminals.remove(&tab_id);
+        self.terminal_subs.remove(&tab_id);
+        self.terminal_meta.remove(&tab_id);
+
+        if pane_became_empty {
+            let mut session_became_empty = false;
+            if let Some(session) = self.data.active_session_mut() {
+                match session.layout.remove_pane(pane_id) {
+                    Ok(Some(next_pane_id)) => {
+                        session.focused_pane_id = next_pane_id;
+                    }
+                    Ok(None) => {
+                        session_became_empty = true;
+                    }
+                    Err(()) => {}
+                }
+            }
+            if session_became_empty {
+                // Replace with a clean shell tab so the session stays ready
+                if let Some((project, _)) = self.data.active_session() {
+                    let root = project.root_path.clone();
+                    let name = root
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("shell")
+                        .to_string();
+                    let fresh_pane = Pane::new(TerminalTab::new(root, name));
+                    let fresh_id = fresh_pane.id;
+                    if let Some(session) = self.data.active_session_mut() {
+                        session.layout = SplitNode::leaf(fresh_pane);
+                        session.focused_pane_id = fresh_id;
+                    }
+                }
+            }
+        }
+
+        self.ensure_active_session_terminals(window, cx);
+        self.focus_active_terminal(window, cx);
+        self.mark_dirty();
+        cx.notify();
+    }
+
+    pub(crate) fn adjust_font_size(&mut self, delta: f32, reset: bool, cx: &mut Context<Self>) {
+        let next = if reset {
+            13.5
+        } else {
+            (self.data.font_size + delta).clamp(9.0, 28.0)
+        };
+        self.data.font_size = next;
+        for view in self.terminals.values() {
+            view.update(cx, |v, cx| v.set_font_size(next, cx));
+        }
+        self.mark_dirty();
+        cx.notify();
+    }
+
+    pub(crate) fn session_status(&self, session_id: SessionId) -> (TerminalStatus, Option<String>) {
+        let Some((_, session)) = self.data.find_session(session_id) else {
+            return (TerminalStatus::Idle, None);
+        };
+        let mut statuses = Vec::new();
+        let mut fg = None;
+        for tid in session.all_terminal_ids() {
+            if let Some(meta) = self.terminal_meta.get(&tid) {
+                statuses.push(meta.status);
+                if fg.is_none() && meta.fg_process.is_some() {
+                    fg = meta.fg_process.clone();
+                }
+            }
+        }
+        (TerminalStatus::aggregate(statuses), fg)
+    }
+
+    pub(crate) fn terminal_status(&self, terminal_id: TerminalId) -> TerminalStatus {
+        self.terminal_meta
+            .get(&terminal_id)
+            .map(|m| m.status)
+            .unwrap_or(TerminalStatus::Idle)
+    }
+
+    pub(crate) fn status_color(&self, status: TerminalStatus) -> gpui::Hsla {
+        match status {
+            TerminalStatus::Running => self.theme.status_running,
+            TerminalStatus::Attention => self.theme.status_attention,
+            TerminalStatus::Idle => self.theme.status_idle,
+            TerminalStatus::Exited => self.theme.status_exited,
+        }
+    }
+
+    // --- Drag Resizing (Sidebar + Split Dividers) ---
+
+    pub(crate) fn compute_split_extent(&self, target_split_id: SplitId) -> f32 {
+        let sidebar_w = if self.data.sidebar_hidden {
+            0.0
+        } else {
+            self.data.sidebar_width
+        };
+        let ws_w = (self.last_window_size.0 - sidebar_w).max(200.0);
+        let ws_h = (self.last_window_size.1 - 38.0).max(200.0);
+        if let Some((_, session)) = self.data.active_session() {
+            if let Some(ext) = find_split_extent(&session.layout, target_split_id, ws_w, ws_h) {
+                return ext.max(120.0);
+            }
+        }
+        ws_w
+    }
+
+    fn handle_global_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.drag_state.clone() else {
+            return;
+        };
+        match drag {
+            DragState::Sidebar {
+                start_x,
+                start_width,
+            } => {
+                let dx = f32::from(event.position.x) - start_x;
+                self.data.sidebar_width = (start_width + dx).clamp(190.0, 440.0);
+                self.mark_dirty();
+                cx.notify();
+            }
+            DragState::Split {
+                split_id,
+                direction,
+                start_pos,
+                start_ratio,
+                container_extent,
+            } => {
+                let cur = match direction {
+                    SplitDirection::Horizontal => f32::from(event.position.x),
+                    SplitDirection::Vertical => f32::from(event.position.y),
+                };
+                let delta_ratio = (cur - start_pos) / container_extent.max(120.0);
+                if let Some(session) = self.data.active_session_mut() {
+                    session
+                        .layout
+                        .set_split_ratio(split_id, start_ratio + delta_ratio);
+                }
+                self.mark_dirty();
+                cx.notify();
+            }
+        }
+    }
+
+    fn handle_global_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.drag_state.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    // --- Global macOS Keyboard Shortcuts ---
+
+    fn handle_global_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &event.keystroke;
+        if !ks.modifiers.platform {
+            return;
+        }
+
+        let focused_pane_id = self.data.active_session().map(|(_, s)| s.focused_pane_id);
+
+        // Cmd+Opt+Arrows: directional pane focus navigation
+        if ks.modifiers.alt && !ks.modifiers.control && !ks.modifiers.shift {
+            let dir = match ks.key.as_str() {
+                "left" => Some(NavDirection::Left),
+                "right" => Some(NavDirection::Right),
+                "up" => Some(NavDirection::Up),
+                "down" => Some(NavDirection::Down),
+                _ => None,
+            };
+            if let (Some(dir), Some(cur_pane)) = (dir, focused_pane_id) {
+                let next_pane = self
+                    .data
+                    .active_session()
+                    .and_then(|(_, s)| s.layout.find_adjacent_pane(cur_pane, dir));
+                if let Some(target) = next_pane {
+                    self.focus_pane(target, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+        }
+
+        if ks.modifiers.control || ks.modifiers.alt {
+            return;
+        }
+
+        match (ks.key.as_str(), ks.modifiers.shift) {
+            ("b", false) => {
+                self.data.sidebar_hidden = !self.data.sidebar_hidden;
+                self.mark_dirty();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            ("o", false) => {
+                self.open_add_project_picker(window, cx);
+                cx.stop_propagation();
+            }
+            ("n", false) => {
+                if let Some((project, _)) = self.data.active_session() {
+                    let pid = project.id;
+                    self.create_session(pid, window, cx);
+                }
+                cx.stop_propagation();
+            }
+            ("t", false) => {
+                if let Some(pane_id) = focused_pane_id {
+                    self.new_tab_in_pane(pane_id, window, cx);
+                }
+                cx.stop_propagation();
+            }
+            ("d", false) => {
+                if let Some(pane_id) = focused_pane_id {
+                    self.split_pane(pane_id, SplitDirection::Horizontal, window, cx);
+                }
+                cx.stop_propagation();
+            }
+            ("d", true) => {
+                if let Some(pane_id) = focused_pane_id {
+                    self.split_pane(pane_id, SplitDirection::Vertical, window, cx);
+                }
+                cx.stop_propagation();
+            }
+            ("w", false) => {
+                if let Some((_, session)) = self.data.active_session() {
+                    let pane_id = session.focused_pane_id;
+                    if let Some(tab_id) = session.active_terminal_id() {
+                        self.close_tab(pane_id, tab_id, window, cx);
+                    }
+                }
+                cx.stop_propagation();
+            }
+            ("]", false) => {
+                if let Some(session) = self.data.active_session_mut() {
+                    if let Some(pane) = session.focused_pane_mut() {
+                        pane.select_next_tab();
+                    }
+                }
+                self.ensure_active_session_terminals(window, cx);
+                self.focus_active_terminal(window, cx);
+                self.mark_dirty();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            ("[", false) => {
+                if let Some(session) = self.data.active_session_mut() {
+                    if let Some(pane) = session.focused_pane_mut() {
+                        pane.select_prev_tab();
+                    }
+                }
+                self.ensure_active_session_terminals(window, cx);
+                self.focus_active_terminal(window, cx);
+                self.mark_dirty();
+                cx.notify();
+                cx.stop_propagation();
+            }
+            ("=" | "+", _) => {
+                self.adjust_font_size(1.0, false, cx);
+                cx.stop_propagation();
+            }
+            ("-", false) => {
+                self.adjust_font_size(-1.0, false, cx);
+                cx.stop_propagation();
+            }
+            ("0", false) => {
+                self.adjust_font_size(0.0, true, cx);
+                cx.stop_propagation();
+            }
+            ("q", false) => {
+                let _ = persistence::save_workspace(&self.data);
+                cx.quit();
+            }
+            _ => {}
+        }
+    }
+
+    fn render_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_info = self.data.active_session().map(|(p, s)| {
+            (
+                p.name.clone(),
+                self.git_branches.get(&p.id).cloned().flatten(),
+                s.title.clone(),
+                s.focused_pane_id,
+            )
+        });
+
+        let sidebar_hidden = self.data.sidebar_hidden;
+        let font_size_label = format!("{:.1}", self.data.font_size);
+
+        div()
+            .id("titlebar")
+            .h(px(38.0))
+            .w_full()
+            .bg(self.theme.titlebar_bg)
+            .border_b_1()
+            .border_color(self.theme.border)
+            .flex()
+            .items_center()
+            .justify_between()
+            .pl(px(80.0)) // Clearance for macOS traffic lights
+            .pr(px(12.0))
+            .child(
+                // Left section: sidebar toggle + brand + active project/branch pill
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("toggle-sidebar-btn")
+                            .px(px(7.0))
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .cursor(CursorStyle::PointingHand)
+                            .text_size(px(12.0))
+                            .text_color(if sidebar_hidden {
+                                self.theme.text_muted
+                            } else {
+                                self.theme.text_primary
+                            })
+                            .bg(if sidebar_hidden {
+                                self.theme.titlebar_bg
+                            } else {
+                                self.theme.project_row_bg
+                            })
+                            .hover(|s| s.bg(self.theme.project_row_hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|shell, _, _, cx| {
+                                    shell.data.sidebar_hidden = !shell.data.sidebar_hidden;
+                                    shell.mark_dirty();
+                                    cx.notify();
+                                }),
+                            )
+                            .child("◧"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .bg(self.theme.accent_soft)
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(self.theme.accent)
+                                    .child(">_ One"),
+                            ),
+                    )
+                    .when_some(active_info.clone(), |el, (proj_name, branch, session_title, _)| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(12.0))
+                                .child(
+                                    div()
+                                        .text_color(self.theme.text_primary)
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .child(proj_name),
+                                )
+                                .when_some(branch, |el, br| {
+                                    el.child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(self.theme.git_branch_bg)
+                                            .text_color(self.theme.git_branch_fg)
+                                            .text_size(px(11.0))
+                                            .child(format!("⎇ {}", br)),
+                                    )
+                                })
+                                .child(div().text_color(self.theme.text_muted).child("/"))
+                                .child(
+                                    div()
+                                        .text_color(self.theme.text_secondary)
+                                        .child(session_title),
+                                ),
+                        )
+                    }),
+            )
+            .child(
+                // Right section: quick split/tab & font controls
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .when_some(active_info, |el, (_, _, _, pane_id)| {
+                        el.child(
+                            div()
+                                .id("tb-new-tab")
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .bg(self.theme.project_row_bg)
+                                .hover(|s| s.bg(self.theme.project_row_hover))
+                                .cursor(CursorStyle::PointingHand)
+                                .text_size(px(11.5))
+                                .text_color(self.theme.text_secondary)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |shell, _, window, cx| {
+                                        shell.new_tab_in_pane(pane_id, window, cx);
+                                    }),
+                                )
+                                .child("+ 终端"),
+                        )
+                        .child(
+                            div()
+                                .id("tb-split-h")
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .bg(self.theme.project_row_bg)
+                                .hover(|s| s.bg(self.theme.project_row_hover))
+                                .cursor(CursorStyle::PointingHand)
+                                .text_size(px(11.5))
+                                .text_color(self.theme.text_secondary)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |shell, _, window, cx| {
+                                        shell.split_pane(
+                                            pane_id,
+                                            SplitDirection::Horizontal,
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child("◫ 左右分屏"),
+                        )
+                        .child(
+                            div()
+                                .id("tb-split-v")
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .bg(self.theme.project_row_bg)
+                                .hover(|s| s.bg(self.theme.project_row_hover))
+                                .cursor(CursorStyle::PointingHand)
+                                .text_size(px(11.5))
+                                .text_color(self.theme.text_secondary)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |shell, _, window, cx| {
+                                        shell.split_pane(
+                                            pane_id,
+                                            SplitDirection::Vertical,
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child("⬓ 上下分屏"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .ml(px(4.0))
+                            .px(px(4.0))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .bg(self.theme.project_row_bg)
+                            .text_size(px(11.0))
+                            .text_color(self.theme.text_muted)
+                            .child(
+                                div()
+                                    .id("font-dec")
+                                    .px(px(4.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(|s| s.text_color(self.theme.text_primary))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|shell, _, _, cx| {
+                                            shell.adjust_font_size(-1.0, false, cx);
+                                        }),
+                                    )
+                                    .child("-"),
+                            )
+                            .child(
+                                div()
+                                    .id("font-reset")
+                                    .px(px(3.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|shell, _, _, cx| {
+                                            shell.adjust_font_size(0.0, true, cx);
+                                        }),
+                                    )
+                                    .child(font_size_label),
+                            )
+                            .child(
+                                div()
+                                    .id("font-inc")
+                                    .px(px(4.0))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .hover(|s| s.text_color(self.theme.text_primary))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|shell, _, _, cx| {
+                                            shell.adjust_font_size(1.0, false, cx);
+                                        }),
+                                    )
+                                    .child("+"),
+                            ),
+                    ),
+            )
+    }
+}
+
+impl Render for AppShell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        self.last_window_size = (f32::from(viewport.width), f32::from(viewport.height));
+
+        let sidebar_hidden = self.data.sidebar_hidden;
+        let sidebar_width = self.data.sidebar_width;
+
+        div()
+            .id("app-root")
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(self.theme.app_bg)
+            .text_color(self.theme.text_primary)
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_global_key_down))
+            .on_mouse_move(cx.listener(Self::handle_global_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_global_mouse_up))
+            .child(self.render_titlebar(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .overflow_hidden()
+                    .when(!sidebar_hidden, |el| {
+                        el.child(
+                            div()
+                                .w(px(sidebar_width))
+                                .h_full()
+                                .flex_shrink_0()
+                                .child(self.render_sidebar(cx)),
+                        )
+                        .child(
+                            // Draggable sidebar resize handle
+                            div()
+                                .id("sidebar-resizer")
+                                .w(px(4.0))
+                                .h_full()
+                                .flex_shrink_0()
+                                .cursor(CursorStyle::ResizeLeftRight)
+                                .bg(self.theme.divider)
+                                .hover(|s| s.bg(self.theme.divider_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |shell, ev: &MouseDownEvent, _, _| {
+                                        shell.drag_state = Some(DragState::Sidebar {
+                                            start_x: f32::from(ev.position.x),
+                                            start_width: shell.data.sidebar_width,
+                                        });
+                                    }),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_full()
+                            .overflow_hidden()
+                            .child(self.render_workspace(cx)),
+                    ),
+            )
+    }
+}
+
+fn find_split_extent(node: &SplitNode, target: SplitId, w: f32, h: f32) -> Option<f32> {
+    match node {
+        SplitNode::Leaf(_) => None,
+        SplitNode::Split {
+            id,
+            direction,
+            ratio,
+            first,
+            second,
+        } => {
+            if *id == target {
+                return Some(match direction {
+                    SplitDirection::Horizontal => w,
+                    SplitDirection::Vertical => h,
+                });
+            }
+            match direction {
+                SplitDirection::Horizontal => {
+                    let w1 = w * *ratio;
+                    find_split_extent(first, target, w1, h)
+                        .or_else(|| find_split_extent(second, target, w - w1, h))
+                }
+                SplitDirection::Vertical => {
+                    let h1 = h * *ratio;
+                    find_split_extent(first, target, w, h1)
+                        .or_else(|| find_split_extent(second, target, w, h - h1))
+                }
+            }
+        }
+    }
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{}…", collected)
+    } else {
+        collected
+    }
+}
