@@ -6,9 +6,10 @@ use gpui::{
 };
 
 use crate::model::{ProjectId, WorkspaceData};
+use crate::services::ai_conversations::AiSource;
 use crate::ui::app_shell::AppShell;
 use crate::ui::rename_input::RenameTarget;
-use crate::ui::theme::Theme;
+use crate::ui::theme::{Theme, rgb, rgba};
 
 #[derive(Clone, Debug)]
 struct DraggedProject {
@@ -80,6 +81,8 @@ impl AppShell {
                 let branch = self.git_branches.get(&project_id).cloned().flatten();
                 let session_count = project.sessions.len();
                 let is_renaming_project = renaming_target == Some(RenameTarget::Project(project_id));
+                let ai_summary = self.ai_summaries.get(&project_id).cloned();
+                let ai_expanded = self.ai_drawer_expanded.contains(&project_id);
 
                 let session_items: Vec<_> = if collapsed {
                     Vec::new()
@@ -569,8 +572,199 @@ impl AppShell {
                                         .text_color(self.theme.text_muted)
                                         .child(sp),
                                 )
-                            }),
+                            })
+                            .when_some(
+                                ai_summary.as_ref().filter(|s| s.total() > 0).cloned(),
+                                |el, summary| {
+                                    el.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "ai-summary-btn-{}",
+                                                project_id
+                                            )))
+                                            .mt(px(3.0))
+                                            .ml(px(14.0))
+                                            .px(px(6.0))
+                                            .py(px(3.0))
+                                            .rounded(px(5.0))
+                                            .bg(self.theme.sidebar_bg)
+                                            .hover(|s| s.bg(self.theme.session_row_hover))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap(px(5.0))
+                                            .text_size(px(10.0))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |shell, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    shell.toggle_ai_drawer(project_id, cx);
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(self.theme.text_secondary)
+                                                    .child(format!(
+                                                        "{} AI对话 {}",
+                                                        if ai_expanded { "▾" } else { "▸" },
+                                                        summary.total()
+                                                    )),
+                                            )
+                                            .when(summary.codex_count > 0, |el| {
+                                                el.child(
+                                                    div()
+                                                        .px(px(4.0))
+                                                        .rounded(px(3.0))
+                                                        .bg(rgba(0x34d399, 0.14))
+                                                        .text_color(rgb(0x34d399))
+                                                        .child(format!(
+                                                            "Codex {}",
+                                                            summary.codex_count
+                                                        )),
+                                                )
+                                            })
+                                            .when(summary.agy_cli_count > 0, |el| {
+                                                el.child(
+                                                    div()
+                                                        .px(px(4.0))
+                                                        .rounded(px(3.0))
+                                                        .bg(rgba(0x6b8cff, 0.16))
+                                                        .text_color(rgb(0x8db0ff))
+                                                        .child(format!(
+                                                            "AGY {}",
+                                                            summary.agy_cli_count
+                                                        )),
+                                                )
+                                            })
+                                            .when(summary.agy_desktop_count > 0, |el| {
+                                                el.child(
+                                                    div()
+                                                        .px(px(4.0))
+                                                        .rounded(px(3.0))
+                                                        .bg(rgba(0xc084fc, 0.16))
+                                                        .text_color(rgb(0xd8b4fe))
+                                                        .child(format!(
+                                                            "客户端 {}",
+                                                            summary.agy_desktop_count
+                                                        )),
+                                                )
+                                            }),
+                                    )
+                                },
+                            ),
                     )
+                    .when(ai_expanded, |el| {
+                        let items = ai_summary
+                            .as_ref()
+                            .map(|s| s.items.clone())
+                            .unwrap_or_default();
+                        if items.is_empty() {
+                            return el;
+                        }
+                        let rows: Vec<_> = items
+                            .into_iter()
+                            .map(|item| {
+                                let (badge_bg, badge_fg) = match item.source {
+                                    AiSource::Codex => (rgba(0x34d399, 0.15), rgb(0x34d399)),
+                                    AiSource::AgyCli => (rgba(0x6b8cff, 0.16), rgb(0x8db0ff)),
+                                    AiSource::AgyDesktop => (rgba(0xc084fc, 0.16), rgb(0xd8b4fe)),
+                                };
+                                let can_resume = item.source.resume_command(&item.id).is_some();
+                                let rel_time = WorkspaceData::format_relative_time(item.updated_at_secs);
+                                let item_id = item.id.clone();
+                                let item_title = item.title.clone();
+                                let item_source_label = item.source.short_label();
+                                let item_for_click = item.clone();
+
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "ai-item-{}-{}",
+                                        project_id, item_id
+                                    )))
+                                    .w_full()
+                                    .px(px(7.0))
+                                    .py(px(5.0))
+                                    .rounded(px(5.0))
+                                    .bg(self.theme.app_bg)
+                                    .when(can_resume, |row| {
+                                        row.cursor(CursorStyle::PointingHand)
+                                            .hover(|s| s.bg(self.theme.session_row_hover))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |shell, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    shell.open_ai_conversation_in_terminal(
+                                                        project_id,
+                                                        item_for_click.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .child(
+                                                div()
+                                                    .px(px(4.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(3.0))
+                                                    .flex_shrink_0()
+                                                    .bg(badge_bg)
+                                                    .text_color(badge_fg)
+                                                    .text_size(px(9.5))
+                                                    .child(item_source_label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_ellipsis()
+                                                    .text_size(px(11.0))
+                                                    .text_color(self.theme.text_secondary)
+                                                    .child(item_title),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(9.5))
+                                            .text_color(self.theme.text_muted)
+                                            .child(rel_time),
+                                    )
+                            })
+                            .collect();
+
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!("ai-drawer-{}", project_id)))
+                                .mt(px(4.0))
+                                .ml(px(10.0))
+                                .p(px(5.0))
+                                .max_h(px(210.0))
+                                .overflow_y_scroll()
+                                .rounded(px(6.0))
+                                .bg(self.theme.app_bg)
+                                .border_1()
+                                .border_color(self.theme.border)
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .children(rows),
+                        )
+                    })
                     .when(!collapsed, |el| {
                         el.child(
                             div()

@@ -14,6 +14,7 @@ use crate::model::{
     DockZone, NavDirection, Pane, PaneId, ProjectId, SessionId, SplitDirection, SplitId, SplitNode,
     TerminalId, TerminalStatus, TerminalTab, WorkspaceData,
 };
+use crate::services::ai_conversations::{self, AiConversationItem, ProjectAiSummary};
 use crate::services::{git, project_detect};
 use crate::terminal::{TerminalView, TerminalViewEvent};
 use crate::ui::rename_input::{RenameInput, RenameInputEvent, RenameTarget};
@@ -65,6 +66,8 @@ pub struct AppShell {
     pub(crate) dirty_persistence: bool,
     pub(crate) pending_archive: HashMap<SessionId, (PathBuf, u8)>,
     pub(crate) suggested_archive: Option<(SessionId, PathBuf)>,
+    pub(crate) ai_summaries: HashMap<ProjectId, ProjectAiSummary>,
+    pub(crate) ai_drawer_expanded: HashSet<ProjectId>,
     focus_handle: FocusHandle,
 }
 
@@ -116,12 +119,15 @@ impl AppShell {
             dirty_persistence: false,
             pending_archive: HashMap::new(),
             suggested_archive: None,
+            ai_summaries: HashMap::new(),
+            ai_drawer_expanded: HashSet::new(),
             focus_handle,
         };
 
         // Spawn terminals only for the initially active session (lazy startup for instant launch!)
         shell.ensure_active_session_terminals(window, cx);
         shell.focus_active_terminal(window, cx);
+        shell.refresh_ai_conversations(cx);
         shell.start_background_loops(ui_wakeup_rx, cx);
 
         shell
@@ -242,6 +248,7 @@ impl AppShell {
                     // Auto-archive sessions in unbound projects when terminal `cd`s into a project dir,
                     // and compute manual 1-click archive suggestion for already-bound projects.
                     if shell.process_cwd_archiving() {
+                        shell.refresh_ai_conversations(cx);
                         ui_changed = true;
                     }
 
@@ -258,6 +265,11 @@ impl AppShell {
                                 ui_changed = true;
                             }
                         }
+                    }
+
+                    // Refresh Codex / Agy CLI / Agy Desktop conversation counts off-thread every ~7s
+                    if tick_count % 10 == 0 {
+                        shell.refresh_ai_conversations(cx);
                     }
 
                     if shell.dirty_persistence {
@@ -525,6 +537,7 @@ impl AppShell {
                         shell
                             .git_branches
                             .insert(project_id, git::detect_git_branch(&path));
+                        shell.refresh_ai_conversations(cx);
                         shell.mark_dirty();
                         cx.notify();
                     });
@@ -559,6 +572,111 @@ impl AppShell {
         cx.notify();
     }
 
+    pub(crate) fn refresh_ai_conversations(&self, cx: &mut Context<Self>) {
+        let project_roots: Vec<(ProjectId, PathBuf)> = self
+            .data
+            .projects
+            .iter()
+            .filter_map(|p| p.root_path.clone().map(|root| (p.id, root)))
+            .collect();
+        if project_roots.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let summaries = cx
+                .background_executor()
+                .spawn(async move {
+                    ai_conversations::scan_projects_ai_conversations(&project_roots)
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.ai_summaries != summaries {
+                    shell.ai_summaries = summaries;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn toggle_ai_drawer(&mut self, project_id: ProjectId, cx: &mut Context<Self>) {
+        if !self.ai_drawer_expanded.remove(&project_id) {
+            self.ai_drawer_expanded.insert(project_id);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_ai_conversation_in_terminal(
+        &mut self,
+        project_id: ProjectId,
+        item: AiConversationItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cmd) = item.source.resume_command(&item.id) else {
+            return;
+        };
+
+        // Ensure project has an active session selected
+        let target_session_id = self
+            .data
+            .projects
+            .iter_mut()
+            .find(|p| p.id == project_id)
+            .map(|p| {
+                p.collapsed = false;
+                if let Some(s) = p.sessions.first() {
+                    s.id
+                } else {
+                    p.add_session(Some(item.title.clone())).id
+                }
+            });
+
+        let Some(sid) = target_session_id else {
+            return;
+        };
+        self.data.active_session_id = Some(sid);
+
+        let cwd = self
+            .data
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.effective_root())
+            .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")));
+
+        let tab_title = format!("{} · {}", item.source.short_label(), item.title);
+        let tab = TerminalTab::new(cwd, truncate_chars(&tab_title, 26));
+        let tab_id = tab.id;
+        let tab_clone = tab.clone();
+
+        if let Some(session) = self.data.find_session_mut(sid) {
+            let pane_id = session.focused_pane_id;
+            if let Some(pane) = session.layout.pane_mut(pane_id) {
+                pane.add_tab(tab);
+            }
+            session.touch();
+        }
+
+        self.ensure_terminal_spawned(&tab_clone, cx);
+        self.focus_active_terminal(window, cx);
+        self.mark_dirty();
+        cx.notify();
+
+        // Give login shell a brief moment to initialize before executing resume command
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(280))
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if let Some(view) = shell.terminals.get(&tab_id).cloned() {
+                    view.update(cx, |v, _| v.send_command(&cmd));
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn reorder_project(
         &mut self,
         dragged_id: ProjectId,
@@ -589,6 +707,7 @@ impl AppShell {
                     }
                     shell.ensure_active_session_terminals(window, cx);
                     shell.focus_active_terminal(window, cx);
+                    shell.refresh_ai_conversations(cx);
                     shell.mark_dirty();
                     cx.notify();
                 });
@@ -1232,10 +1351,12 @@ impl AppShell {
     fn render_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let active_info = self.data.active_session().map(|(p, s)| {
             (
+                p.id,
                 p.name.clone(),
                 self.git_branches.get(&p.id).cloned().flatten(),
                 s.title.clone(),
                 s.focused_pane_id,
+                self.ai_summaries.get(&p.id).cloned(),
             )
         });
 
@@ -1308,7 +1429,20 @@ impl AppShell {
                                     .child(">_ One"),
                             ),
                     )
-                    .when_some(active_info.clone(), |el, (proj_name, branch, session_title, _)| {
+                    .when_some(active_info.clone(), |el, (proj_id, proj_name, branch, session_title, _, ai_summary)| {
+                        let ai_pill = ai_summary.filter(|s| s.total() > 0).map(|s| {
+                            let mut parts = Vec::new();
+                            if s.codex_count > 0 {
+                                parts.push(format!("Codex {}", s.codex_count));
+                            }
+                            if s.agy_cli_count > 0 {
+                                parts.push(format!("AGY {}", s.agy_cli_count));
+                            }
+                            if s.agy_desktop_count > 0 {
+                                parts.push(format!("客户端 {}", s.agy_desktop_count));
+                            }
+                            format!("AI {} ({})", s.total(), parts.join(" · "))
+                        });
                         el.child(
                             div()
                                 .flex()
@@ -1338,7 +1472,30 @@ impl AppShell {
                                     div()
                                         .text_color(self.theme.text_secondary)
                                         .child(session_title),
-                                ),
+                                )
+                                .when_some(ai_pill, |el, label| {
+                                    el.child(
+                                        div()
+                                            .id("tb-ai-summary")
+                                            .ml(px(4.0))
+                                            .px(px(7.0))
+                                            .py(px(1.5))
+                                            .rounded(px(4.0))
+                                            .bg(self.theme.project_row_bg)
+                                            .hover(|s| s.bg(self.theme.project_row_hover))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .text_size(px(10.5))
+                                            .text_color(self.theme.git_branch_fg)
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |shell, _, _, cx| {
+                                                    shell.data.sidebar_hidden = false;
+                                                    shell.toggle_ai_drawer(proj_id, cx);
+                                                }),
+                                            )
+                                            .child(label),
+                                    )
+                                }),
                         )
                     })
                     .when_some(suggestion, |el, (sid, target_root)| {
@@ -1378,7 +1535,7 @@ impl AppShell {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .when_some(active_info, |el, (_, _, _, pane_id)| {
+                    .when_some(active_info, |el, (_, _, _, _, pane_id, _)| {
                         el.child(
                             div()
                                 .id("tb-new-tab")

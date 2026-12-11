@@ -9,12 +9,13 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::{CursorShape, Handler};
 use crossbeam_channel::Sender;
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font, FontStyle, FontWeight,
-    GlobalElementId, Hsla, InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent,
-    Keystroke, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    ScrollDelta, ScrollEvent, SharedString, Style, TextAlign, TextRun, UTF16Selection,
-    UnderlineStyle, Window, div, fill, outline, point, prelude::*, px, relative, size,
+    App, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, Element, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle,
+    Focusable, Font, FontStyle, FontWeight, GlobalElementId, Hsla, ImageFormat, InspectorElementId,
+    InteractiveElement, IntoElement, KeyDownEvent, Keystroke, LayoutId, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent,
+    SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, div, fill,
+    outline, point, prelude::*, px, relative, size,
 };
 
 use crate::model::{TerminalId, TerminalStatus};
@@ -146,6 +147,44 @@ impl TerminalView {
             // Normalize CRLF/LF to CR for standard terminal paste
             let normalized = text.replace("\r\n", "\r").replace('\n', "\r");
             self.backend.write_bytes(normalized.into_bytes());
+        }
+    }
+
+    pub fn send_command(&self, cmd: &str) {
+        let mut bytes = cmd.as_bytes().to_vec();
+        bytes.push(b'\r');
+        self.backend.write_bytes(bytes);
+    }
+
+    pub fn paste_clipboard_item(&self, item: &ClipboardItem) {
+        // 1. Finder-copied files/images (ExternalPaths) take priority over fallback filename string
+        for entry in item.entries() {
+            if let ClipboardEntry::ExternalPaths(ext) = entry {
+                let formatted = format_paths_for_paste(ext.paths());
+                if !formatted.is_empty() {
+                    self.paste_text(&formatted);
+                    return;
+                }
+            }
+        }
+
+        // 2. Plain text
+        if let Some(text) = item.text() {
+            if !text.is_empty() {
+                self.paste_text(&text);
+                return;
+            }
+        }
+
+        // 3. Screenshot / copied image in clipboard -> save as PNG file and paste path (works in agy, codex, claude!)
+        for entry in item.entries() {
+            if let ClipboardEntry::Image(img) = entry {
+                if let Some(saved_path) = save_clipboard_image_to_temp(img.format, &img.bytes) {
+                    let formatted = format_paths_for_paste(&[saved_path]);
+                    self.paste_text(&formatted);
+                    return;
+                }
+            }
         }
     }
 
@@ -446,9 +485,7 @@ impl TerminalView {
                     }
                     "v" => {
                         if let Some(item) = cx.read_from_clipboard() {
-                            if let Some(text) = item.text() {
-                                self.paste_text(&text);
-                            }
+                            self.paste_clipboard_item(&item);
                         }
                         cx.stop_propagation();
                         return;
@@ -701,6 +738,13 @@ impl Render for TerminalView {
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::handle_mouse_up))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::handle_mouse_up))
             .on_scroll(cx.listener(Self::handle_scroll_wheel))
+            .on_drop(cx.listener(|view, ext: &ExternalPaths, window, cx| {
+                window.focus(&view.focus_handle, cx);
+                let formatted = format_paths_for_paste(ext.paths());
+                if !formatted.is_empty() {
+                    view.paste_text(&formatted);
+                }
+            }))
             .child(TerminalCanvas {
                 entity,
                 focus_handle,
@@ -1279,6 +1323,76 @@ fn encode_non_printable_or_modified_key(ks: &Keystroke, mode: TermMode) -> Optio
     None
 }
 
+fn format_paths_for_paste(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|p| {
+            let s = p.to_string_lossy();
+            let mut out = String::with_capacity(s.len());
+            for ch in s.chars() {
+                if matches!(
+                    ch,
+                    ' ' | '\\' | '\'' | '"' | '(' | ')' | '[' | ']' | '&' | ';' | '$' | '!' | '*' | '?' | '#'
+                ) {
+                    out.push('\\');
+                }
+                out.push(ch);
+            }
+            out
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn save_clipboard_image_to_temp(format: ImageFormat, bytes: &[u8]) -> Option<PathBuf> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    if bytes.is_empty() {
+        return None;
+    }
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join("one-clipboard");
+    let _ = std::fs::create_dir_all(&dir);
+
+    let ext = match format {
+        ImageFormat::Png => "png",
+        ImageFormat::Jpeg => "jpg",
+        ImageFormat::Webp => "webp",
+        ImageFormat::Gif => "gif",
+        ImageFormat::Tiff => "tiff",
+        ImageFormat::Bmp => "bmp",
+        ImageFormat::Svg => "svg",
+        _ => "png",
+    };
+
+    let raw_path = dir.join(format!("paste-{}.{}", ts, ext));
+    std::fs::write(&raw_path, bytes).ok()?;
+
+    // Convert TIFF/BMP screenshots to universal PNG on macOS so all AI CLIs (agy/codex/claude) accept them
+    #[cfg(target_os = "macos")]
+    if matches!(format, ImageFormat::Tiff | ImageFormat::Bmp) {
+        let png_path = dir.join(format!("paste-{}.png", ts));
+        let status = std::process::Command::new("/usr/bin/sips")
+            .args(["-s", "format", "png"])
+            .arg(&raw_path)
+            .arg("--out")
+            .arg(&png_path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if status.is_ok_and(|s| s.success()) && png_path.is_file() {
+            let _ = std::fs::remove_file(&raw_path);
+            return Some(png_path);
+        }
+    }
+
+    Some(raw_path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1341,6 +1455,18 @@ mod tests {
         assert_eq!(
             encode_non_printable_or_modified_key(&ks("a", Modifiers::default()), normal),
             None
+        );
+    }
+
+    #[test]
+    fn formats_paths_for_terminal_paste() {
+        assert_eq!(
+            format_paths_for_paste(&[PathBuf::from("/tmp/one-clipboard/paste-1.png")]),
+            "/tmp/one-clipboard/paste-1.png"
+        );
+        assert_eq!(
+            format_paths_for_paste(&[PathBuf::from("/Users/me/My Shots/screen 1.png")]),
+            "/Users/me/My\\ Shots/screen\\ 1.png"
         );
     }
 }
