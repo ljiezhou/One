@@ -35,7 +35,16 @@ pub enum DockZone {
 pub enum TabKind {
     #[default]
     Terminal,
-    Browser { url: String },
+    Browser {
+        url: String,
+    },
+    FilePreview {
+        path: PathBuf,
+        #[serde(default)]
+        line_start: Option<usize>,
+        #[serde(default)]
+        line_end: Option<usize>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -79,8 +88,39 @@ impl TerminalTab {
         }
     }
 
+    pub fn new_file_preview(
+        path: PathBuf,
+        line_start: Option<usize>,
+        line_end: Option<usize>,
+    ) -> Self {
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("文件预览")
+            .to_string();
+        Self {
+            id: Uuid::new_v4(),
+            title: name,
+            custom_title: None,
+            cwd: path.parent().map(|p| p.to_path_buf()).unwrap_or_default(),
+            kind: TabKind::FilePreview {
+                path,
+                line_start,
+                line_end,
+            },
+        }
+    }
+
     pub fn is_browser(&self) -> bool {
         matches!(self.kind, TabKind::Browser { .. })
+    }
+
+    pub fn is_file_preview(&self) -> bool {
+        matches!(self.kind, TabKind::FilePreview { .. })
+    }
+
+    pub fn is_side_panel(&self) -> bool {
+        self.is_browser() || self.is_file_preview()
     }
 
     pub fn display_title(&self) -> &str {

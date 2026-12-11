@@ -5,7 +5,7 @@ use gpui::{
 
 use crate::model::{DockZone, Pane, PaneId, SplitDirection, TerminalId};
 use crate::ui::app_shell::{AppShell, render_split_h_icon, render_split_v_icon};
-use crate::ui::theme::{Theme, rgba};
+use crate::ui::theme::{Theme, rgb, rgba};
 
 #[derive(Clone, Debug)]
 struct DraggedTab {
@@ -48,6 +48,7 @@ impl AppShell {
         let active_tab_id = pane.active_tab().map(|t| t.id);
         let active_terminal = active_tab_id.and_then(|id| self.terminals.get(&id).cloned());
         let active_browser = active_tab_id.and_then(|id| self.browsers.get(&id).cloned());
+        let active_preview = active_tab_id.and_then(|id| self.previews.get(&id).cloned());
         let has_active_drag = cx.has_active_drag();
         let accent = self.theme.accent;
         let dock_fill = rgba(0x5b82f6, 0.24);
@@ -61,9 +62,12 @@ impl AppShell {
                 let tab_id = tab.id;
                 let is_active_tab = idx == pane.active_tab;
                 let is_browser = tab.is_browser();
+                let is_preview = tab.is_file_preview();
                 let status = self.terminal_status(tab_id);
                 let dot_color = if is_browser {
                     self.theme.accent
+                } else if is_preview {
+                    rgb(0x73daca)
                 } else {
                     self.status_color(status)
                 };
@@ -334,7 +338,7 @@ impl AppShell {
                     ),
             )
             .child(
-                // Active Terminal or Embedded Browser Body + dynamic 5-Zone Docking Overlay while dragging any Tab
+                // Active Terminal, Embedded Browser, or File Preview Body + 5-Zone Docking Overlay
                 div()
                     .relative()
                     .flex_1()
@@ -343,6 +347,7 @@ impl AppShell {
                     .overflow_hidden()
                     .when_some(active_terminal, |el, term| el.child(term))
                     .when_some(active_browser, |el, browser| el.child(browser))
+                    .when_some(active_preview, |el, preview| el.child(preview))
                     .when(has_active_drag, |el| {
                         el.child(self.render_dock_overlay(pane_id, pane_tab_count, cx))
                     }),

@@ -15,9 +15,11 @@ use crate::model::{
     SplitId, SplitNode, TabKind, TerminalId, TerminalStatus, TerminalTab, WorkspaceData,
 };
 use crate::services::ai_conversations::{self, AiConversationItem, ProjectAiSummary};
+use crate::services::file_link::{self, FileLinkTarget};
 use crate::services::{git, project_detect};
 use crate::terminal::{TerminalView, TerminalViewEvent};
 use crate::ui::browser_view::{self, BrowserView};
+use crate::ui::file_preview::FilePreviewView;
 use crate::ui::rename_input::{RenameInput, RenameInputEvent, RenameTarget};
 use crate::ui::theme::{Theme, rgba};
 
@@ -57,6 +59,7 @@ pub struct AppShell {
     pub(crate) theme: Theme,
     pub(crate) terminals: HashMap<TerminalId, Entity<TerminalView>>,
     pub(crate) browsers: HashMap<TerminalId, Entity<BrowserView>>,
+    pub(crate) previews: HashMap<TerminalId, Entity<FilePreviewView>>,
     pub(crate) terminal_subs: HashMap<TerminalId, Subscription>,
     pub(crate) terminal_meta: HashMap<TerminalId, RuntimeTerminalMeta>,
     pub(crate) git_branches: HashMap<ProjectId, Option<String>>,
@@ -112,6 +115,7 @@ impl AppShell {
             theme,
             terminals: HashMap::new(),
             browsers: HashMap::new(),
+            previews: HashMap::new(),
             terminal_subs: HashMap::new(),
             terminal_meta: HashMap::new(),
             git_branches,
@@ -359,6 +363,27 @@ impl AppShell {
             return;
         }
 
+        if let TabKind::FilePreview {
+            path,
+            line_start,
+            line_end,
+        } = &tab.kind
+        {
+            if self.previews.contains_key(&tab.id) {
+                return;
+            }
+            let id = tab.id;
+            let path = path.clone();
+            let ls = *line_start;
+            let le = *line_end;
+            let font_family = self.config.font_family.clone();
+            let font_size = self.data.font_size;
+            let theme = self.theme.clone();
+            let entity = cx.new(|_| FilePreviewView::new(id, path, ls, le, font_family, font_size, theme));
+            self.previews.insert(id, entity);
+            return;
+        }
+
         if self.terminals.contains_key(&tab.id) {
             return;
         }
@@ -393,6 +418,9 @@ impl AppShell {
                 }
                 TerminalViewEvent::LinkClicked { url, alt_pressed } => {
                     shell.on_terminal_link_clicked(url.clone(), *alt_pressed, window, cx);
+                }
+                TerminalViewEvent::LinkRightClicked { url } => {
+                    shell.on_terminal_link_right_clicked(url.clone(), cx);
                 }
             }
         });
@@ -479,15 +507,6 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if url.starts_with("file://") {
-            if let Some(path) = ai_conversations::file_uri_to_path(&url) {
-                browser_view::reveal_local_path(&path);
-            } else {
-                browser_view::open_in_system_default(&url);
-            }
-            return;
-        }
-
         if url.starts_with("http://") || url.starts_with("https://") {
             match (self.data.link_open_mode, alt_pressed) {
                 (LinkOpenMode::InApp, false) | (LinkOpenMode::External, true) => {
@@ -504,7 +523,146 @@ impl AppShell {
             return;
         }
 
+        // Local file link (`file://...#L48-L52`, `~/...`, `/...`, or relative path)
+        let base_dir = self.data.active_session().map(|(proj, session)| {
+            let pane_id = session.focused_pane_id;
+            let live = self.current_cwd_for_pane(pane_id, cx);
+            if live.is_dir() {
+                live
+            } else {
+                proj.effective_root()
+            }
+        });
+
+        if let Some(target) = file_link::parse_file_link(&url, base_dir.as_deref()) {
+            if target.path.is_dir() || file_link::is_external_only_binary(&target.path) {
+                browser_view::reveal_local_path(&target.path);
+            } else if alt_pressed {
+                browser_view::reveal_local_path(&target.path);
+            } else {
+                self.open_file_in_preview_pane(target, window, cx);
+            }
+            return;
+        }
+
         browser_view::open_in_system_default(&url);
+    }
+
+    fn on_terminal_link_right_clicked(&mut self, url: String, cx: &mut Context<Self>) {
+        if url.starts_with("http://") || url.starts_with("https://") {
+            browser_view::open_in_system_default(&url);
+            return;
+        }
+
+        let base_dir = self.data.active_session().map(|(proj, session)| {
+            let pane_id = session.focused_pane_id;
+            let live = self.current_cwd_for_pane(pane_id, cx);
+            if live.is_dir() {
+                live
+            } else {
+                proj.effective_root()
+            }
+        });
+
+        if let Some(target) = file_link::parse_file_link(&url, base_dir.as_deref()) {
+            browser_view::reveal_local_path(&target.path);
+        }
+    }
+
+    pub(crate) fn open_file_in_preview_pane(
+        &mut self,
+        target: FileLinkTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target_norm = target
+            .path
+            .canonicalize()
+            .unwrap_or_else(|_| target.path.clone());
+
+        // 1. If the exact same file is already open in a preview tab in the active session,
+        // focus that tab, reload from disk, and jump straight to the new line range!
+        let existing_same_file: Option<(PaneId, usize, TerminalId)> =
+            self.data.active_session().and_then(|(_, session)| {
+                for pane in session.layout.all_panes() {
+                    for (idx, tab) in pane.tabs.iter().enumerate() {
+                        if let TabKind::FilePreview { path, .. } = &tab.kind {
+                            let pn = path.canonicalize().unwrap_or_else(|_| path.clone());
+                            if pn == target_norm {
+                                return Some((pane.id, idx, tab.id));
+                            }
+                        }
+                    }
+                }
+                None
+            });
+
+        if let Some((pane_id, tab_idx, tab_id)) = existing_same_file {
+            if let Some(session) = self.data.active_session_mut() {
+                session.focused_pane_id = pane_id;
+                if let Some(pane) = session.layout.pane_mut(pane_id) {
+                    pane.select_tab(tab_idx);
+                    if let Some(tab) = pane.tabs.get_mut(tab_idx) {
+                        tab.kind = TabKind::FilePreview {
+                            path: target.path.clone(),
+                            line_start: target.line_start,
+                            line_end: target.line_end,
+                        };
+                    }
+                }
+                session.touch();
+            }
+            if let Some(view) = self.previews.get(&tab_id).cloned() {
+                view.update(cx, |v, cx| {
+                    v.reload_and_jump(target.line_start, target.line_end, cx);
+                });
+            }
+            self.ensure_active_session_terminals(window, cx);
+            self.mark_dirty();
+            cx.notify();
+            return;
+        }
+
+        // 2. Otherwise reuse an existing right-side Preview/Browser pane, or split right!
+        let preview_tab =
+            TerminalTab::new_file_preview(target.path, target.line_start, target.line_end);
+        let tab_clone = preview_tab.clone();
+
+        let existing_side_pane = self.data.active_session().and_then(|(_, session)| {
+            session
+                .layout
+                .all_panes()
+                .into_iter()
+                .find(|p| p.tabs.iter().any(|t| t.is_side_panel()))
+                .map(|p| p.id)
+        });
+
+        if let Some(side_pane_id) = existing_side_pane {
+            if let Some(session) = self.data.active_session_mut() {
+                if let Some(pane) = session.layout.pane_mut(side_pane_id) {
+                    pane.add_tab(preview_tab);
+                }
+                session.focused_pane_id = side_pane_id;
+                session.touch();
+            }
+        } else {
+            let new_pane = Pane::new(preview_tab);
+            let new_pane_id = new_pane.id;
+            if let Some(session) = self.data.active_session_mut() {
+                let target_pane = session.focused_pane_id;
+                if session
+                    .layout
+                    .split_pane(target_pane, SplitDirection::Horizontal, new_pane)
+                {
+                    session.focused_pane_id = new_pane_id;
+                    session.touch();
+                }
+            }
+        }
+
+        self.ensure_terminal_spawned(&tab_clone, window, cx);
+        self.mark_dirty();
+        cx.notify();
     }
 
     pub(crate) fn open_url_in_app_browser(
@@ -524,7 +682,7 @@ impl AppShell {
                 .layout
                 .all_panes()
                 .into_iter()
-                .find(|p| p.tabs.iter().any(|t| t.is_browser()))
+                .find(|p| p.tabs.iter().any(|t| t.is_side_panel()))
                 .map(|p| p.id)
         });
 
@@ -582,6 +740,9 @@ impl AppShell {
                     let mut resolved: Option<PathBuf> = None;
                     for pane in session.layout.all_panes() {
                         if let Some(tab) = pane.active_tab() {
+                            if tab.is_side_panel() {
+                                continue;
+                            }
                             if let Some(root) =
                                 project_detect::resolve_project_root(&tab.cwd, &existing_roots)
                             {
@@ -991,6 +1152,7 @@ impl AppShell {
         for tid in removed_terms {
             self.terminals.remove(&tid);
             self.browsers.remove(&tid);
+            self.previews.remove(&tid);
             self.terminal_subs.remove(&tid);
             self.terminal_meta.remove(&tid);
         }
@@ -1019,6 +1181,7 @@ impl AppShell {
         for tid in removed_terms {
             self.terminals.remove(&tid);
             self.browsers.remove(&tid);
+            self.previews.remove(&tid);
             self.terminal_subs.remove(&tid);
             self.terminal_meta.remove(&tid);
         }
@@ -1035,7 +1198,7 @@ impl AppShell {
         if let Some((project, session)) = self.data.active_session() {
             if let Some(pane) = session.layout.pane(pane_id) {
                 if let Some(tab) = pane.active_tab() {
-                    if !tab.is_browser() {
+                    if !tab.is_side_panel() {
                         if let Some(view) = self.terminals.get(&tab.id) {
                             if let Some(live_cwd) = view.read(cx).current_cwd() {
                                 return live_cwd;
@@ -1215,6 +1378,7 @@ impl AppShell {
         }
         self.terminals.remove(&tab_id);
         self.browsers.remove(&tab_id);
+        self.previews.remove(&tab_id);
         self.terminal_subs.remove(&tab_id);
         self.terminal_meta.remove(&tab_id);
 
@@ -1265,6 +1429,9 @@ impl AppShell {
         self.data.font_size = next;
         for view in self.terminals.values() {
             view.update(cx, |v, cx| v.set_font_size(next, cx));
+        }
+        for preview in self.previews.values() {
+            preview.update(cx, |p, cx| p.set_font_size(next, cx));
         }
         self.mark_dirty();
         cx.notify();

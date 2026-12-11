@@ -19,6 +19,7 @@ use gpui::{
 };
 
 use crate::model::{TerminalId, TerminalStatus};
+use crate::services::file_link;
 use crate::terminal::backend::TerminalBackend;
 use crate::ui::theme::Theme;
 
@@ -26,6 +27,7 @@ use crate::ui::theme::Theme;
 pub enum TerminalViewEvent {
     Clicked(TerminalId),
     LinkClicked { url: String, alt_pressed: bool },
+    LinkRightClicked { url: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -379,12 +381,25 @@ impl TerminalView {
             row_chars.push((c, cell.c));
         }
 
-        find_url_at_col(&row_chars, col).map(|(url, col_start, col_end)| HoveredLink {
-            url,
-            row: viewport_row,
-            col_start,
-            col_end,
-        })
+        if let Some((url, col_start, col_end)) = find_url_at_col(&row_chars, col) {
+            return Some(HoveredLink {
+                url,
+                row: viewport_row,
+                col_start,
+                col_end,
+            });
+        }
+
+        // 3. Fallback: detect plain-text local file path (`~/...`, `/...`, `src/foo.rs:10-20`)
+        let cwd = self.backend.current_cwd();
+        file_link::find_file_path_at_col(&row_chars, col, cwd.as_deref()).map(
+            |(path_tok, col_start, col_end)| HoveredLink {
+                url: path_tok,
+                row: viewport_row,
+                col_start,
+                col_end,
+            },
+        )
     }
 
     fn encode_sgr_mouse(&self, button_code: u8, col: usize, row: usize, pressed: bool) {
@@ -418,6 +433,14 @@ impl TerminalView {
             let row = (pt.line.0 + display_offset).max(0) as usize;
             self.encode_sgr_mouse(btn, pt.column.0, row, true);
             return;
+        }
+
+        if event.button == MouseButton::Right {
+            if let Some(link) = self.detect_link_at_pixel(event.position) {
+                cx.emit(TerminalViewEvent::LinkRightClicked { url: link.url });
+                cx.stop_propagation();
+                return;
+            }
         }
 
         if event.button == MouseButton::Left {
