@@ -559,6 +559,18 @@ impl AppShell {
         cx.notify();
     }
 
+    pub(crate) fn reorder_project(
+        &mut self,
+        dragged_id: ProjectId,
+        target_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.data.reorder_project(dragged_id, target_index) {
+            self.mark_dirty();
+            cx.notify();
+        }
+    }
+
     pub(crate) fn open_add_project_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,

@@ -1,13 +1,41 @@
 use std::path::Path;
 
 use gpui::{
-    Context, CursorStyle, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    SharedString, div, prelude::*, px,
+    ClickEvent, Context, CursorStyle, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, SharedString, Window, div, prelude::*, px,
 };
 
-use crate::model::WorkspaceData;
+use crate::model::{ProjectId, WorkspaceData};
 use crate::ui::app_shell::AppShell;
 use crate::ui::rename_input::RenameTarget;
+use crate::ui::theme::Theme;
+
+#[derive(Clone, Debug)]
+struct DraggedProject {
+    id: ProjectId,
+    name: String,
+}
+
+struct DraggedProjectPreview {
+    name: String,
+    theme: Theme,
+}
+
+impl gpui::Render for DraggedProjectPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(px(7.0))
+            .bg(self.theme.session_row_active)
+            .border_1()
+            .border_color(self.theme.accent)
+            .text_size(px(12.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(self.theme.text_primary)
+            .child(self.name.clone())
+    }
+}
 
 fn short_display_path(path: &Path) -> String {
     if let Some(home) = dirs::home_dir() {
@@ -32,14 +60,21 @@ impl AppShell {
             .as_ref()
             .map(|input| input.read(cx).target);
 
+        let project_count = self.data.projects.len();
+        let accent_color = self.theme.accent;
+        let preview_theme = self.theme.clone();
+
         let project_views: Vec<_> = self
             .data
             .projects
             .iter()
-            .map(|project| {
+            .enumerate()
+            .map(|(project_idx, project)| {
                 let project_id = project.id;
                 let collapsed = project.collapsed;
                 let project_name = project.name.clone();
+                let drag_name = project_name.clone();
+                let drag_theme = preview_theme.clone();
                 let short_path = project.root_path.as_deref().map(short_display_path);
                 let has_bound_path = project.root_path.is_some();
                 let branch = self.git_branches.get(&project_id).cloned().flatten();
@@ -267,15 +302,26 @@ impl AppShell {
                         .collect()
                 };
 
-                // Project Group Container (Image 2 collapsible tree style)
+                // Project Group Container (supports drag-and-drop reordering, never auto-sorts)
                 div()
                     .id(SharedString::from(format!("project-group-{}", project_id)))
                     .w_full()
                     .mb(px(8.0))
+                    .pt(px(2.0))
                     .flex()
                     .flex_col()
+                    .drag_over::<DraggedProject>(move |style, dragged, _, _| {
+                        if dragged.id != project_id {
+                            style.border_t_2().border_color(accent_color)
+                        } else {
+                            style
+                        }
+                    })
+                    .on_drop(cx.listener(move |shell, dragged: &DraggedProject, _, cx| {
+                        shell.reorder_project(dragged.id, project_idx, cx);
+                    }))
                     .child(
-                        // Project Header Row
+                        // Project Header Row (draggable!)
                         div()
                             .id(SharedString::from(format!("project-hdr-{}", project_id)))
                             .w_full()
@@ -288,20 +334,30 @@ impl AppShell {
                             .flex()
                             .flex_col()
                             .gap(px(3.0))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |shell, ev: &MouseDownEvent, window, cx| {
-                                    if ev.click_count == 2 {
-                                        shell.start_rename(
-                                            RenameTarget::Project(project_id),
-                                            window,
-                                            cx,
-                                        );
-                                    } else {
-                                        shell.toggle_project_collapse(project_id, cx);
-                                    }
-                                }),
+                            .on_drag(
+                                DraggedProject {
+                                    id: project_id,
+                                    name: drag_name,
+                                },
+                                move |dragged, _, _, cx| {
+                                    let theme = drag_theme.clone();
+                                    cx.new(|_| DraggedProjectPreview {
+                                        name: dragged.name.clone(),
+                                        theme,
+                                    })
+                                },
                             )
+                            .on_click(cx.listener(move |shell, ev: &ClickEvent, window, cx| {
+                                if ev.click_count() == 2 {
+                                    shell.start_rename(
+                                        RenameTarget::Project(project_id),
+                                        window,
+                                        cx,
+                                    );
+                                } else {
+                                    shell.toggle_project_collapse(project_id, cx);
+                                }
+                            }))
                             .child(
                                 div()
                                     .flex()
@@ -582,7 +638,20 @@ impl AppShell {
                     .overflow_y_scroll()
                     .px(px(8.0))
                     .py(px(8.0))
-                    .children(project_views),
+                    .children(project_views)
+                    .child(
+                        // Bottom drop slot so any project can be dragged to the very end of the list
+                        div()
+                            .id("project-drop-end")
+                            .w_full()
+                            .h(px(32.0))
+                            .drag_over::<DraggedProject>(move |style, _, _, _| {
+                                style.border_t_2().border_color(accent_color)
+                            })
+                            .on_drop(cx.listener(move |shell, dragged: &DraggedProject, _, cx| {
+                                shell.reorder_project(dragged.id, project_count, cx);
+                            })),
+                    ),
             )
             .child(
                 div()

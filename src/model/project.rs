@@ -332,6 +332,12 @@ impl WorkspaceData {
             })
         });
 
+        // Check if source project is a temporary unbound placeholder that will become empty
+        let replace_in_place = existing_target_idx.is_none()
+            && self.projects[src_proj_idx].root_path.is_none()
+            && self.projects[src_proj_idx].sessions.len() == 1
+            && self.projects[src_proj_idx].name != "自由工作区";
+
         // Remove session from source project (preserving all TerminalIds & layout!)
         let mut session = self.projects[src_proj_idx].sessions.remove(sess_idx);
         session.touch();
@@ -341,6 +347,13 @@ impl WorkspaceData {
             target.collapsed = false;
             target.sessions.insert(0, session);
             (target.id, false)
+        } else if replace_in_place {
+            // Convert in-place so the project never jumps to another position in the sidebar
+            let mut new_project = Project::new_empty_with_path(target_root);
+            let new_pid = new_project.id;
+            new_project.sessions.push(session);
+            self.projects[src_proj_idx] = new_project;
+            return Some((new_pid, true));
         } else {
             let mut new_project = Project::new_empty_with_path(target_root);
             let new_pid = new_project.id;
@@ -360,6 +373,26 @@ impl WorkspaceData {
         }
 
         Some((target_project_id, created_new))
+    }
+
+    /// Manually reorder a project to `target_index` (0..=projects.len()).
+    /// Never auto-sorts; strictly preserves user-chosen order.
+    pub fn reorder_project(&mut self, dragged_id: ProjectId, target_index: usize) -> bool {
+        let Some(from_idx) = self.projects.iter().position(|p| p.id == dragged_id) else {
+            return false;
+        };
+        let bounded_target = target_index.min(self.projects.len());
+        if from_idx == bounded_target || from_idx + 1 == bounded_target {
+            return false;
+        }
+        let project = self.projects.remove(from_idx);
+        let insert_idx = if from_idx < bounded_target {
+            bounded_target - 1
+        } else {
+            bounded_target
+        };
+        self.projects.insert(insert_idx, project);
+        true
     }
 
     /// Remove a session and return all terminal IDs that belonged to it.
@@ -443,5 +476,28 @@ mod tests {
         assert_eq!(data.projects.len(), 2);
         let target_proj = data.projects.iter().find(|p| p.id == proj_id).unwrap();
         assert_eq!(target_proj.sessions.len(), 2);
+    }
+
+    #[test]
+    fn manual_reorder_project_up_down_and_end() {
+        let mut data = WorkspaceData::default();
+        let p0 = data.projects[0].id;
+        let (p1, _) = data.create_blank_project();
+        let (p2, _) = data.create_blank_project();
+        let ids = |d: &WorkspaceData| d.projects.iter().map(|p| p.id).collect::<Vec<_>>();
+        assert_eq!(ids(&data), vec![p0, p1, p2]);
+
+        // Move p2 before p0
+        assert!(data.reorder_project(p2, 0));
+        assert_eq!(ids(&data), vec![p2, p0, p1]);
+
+        // Move p2 to the very end
+        assert!(data.reorder_project(p2, 3));
+        assert_eq!(ids(&data), vec![p0, p1, p2]);
+
+        // No-op when dropping on same slot
+        assert!(!data.reorder_project(p1, 1));
+        assert!(!data.reorder_project(p1, 2));
+        assert_eq!(ids(&data), vec![p0, p1, p2]);
     }
 }
