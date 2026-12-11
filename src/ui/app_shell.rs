@@ -1376,6 +1376,14 @@ impl AppShell {
             .justify_between()
             .pl(px(80.0)) // Clearance for macOS traffic lights
             .pr(px(12.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                |ev: &MouseDownEvent, window, _| {
+                    if ev.click_count == 2 {
+                        window.zoom_window();
+                    }
+                },
+            )
             .child(
                 // Left section: sidebar toggle + brand + active project/branch pill
                 div()
@@ -1401,6 +1409,7 @@ impl AppShell {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|shell, _, _, cx| {
+                                    cx.stop_propagation();
                                     shell.data.sidebar_hidden = !shell.data.sidebar_hidden;
                                     shell.mark_dirty();
                                     cx.notify();
@@ -1489,6 +1498,7 @@ impl AppShell {
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |shell, _, _, cx| {
+                                                    cx.stop_propagation();
                                                     shell.data.sidebar_hidden = false;
                                                     shell.toggle_ai_drawer(proj_id, cx);
                                                 }),
@@ -1518,6 +1528,7 @@ impl AppShell {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |shell, _, _, cx| {
+                                        cx.stop_propagation();
                                         shell.archive_session_to_suggested(
                                             sid,
                                             target_root.clone(),
@@ -1550,6 +1561,7 @@ impl AppShell {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |shell, _, window, cx| {
+                                        cx.stop_propagation();
                                         shell.new_tab_in_pane(pane_id, window, cx);
                                     }),
                                 )
@@ -1572,6 +1584,7 @@ impl AppShell {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |shell, _, window, cx| {
+                                        cx.stop_propagation();
                                         shell.split_pane(
                                             pane_id,
                                             SplitDirection::Horizontal,
@@ -1600,6 +1613,7 @@ impl AppShell {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |shell, _, window, cx| {
+                                        cx.stop_propagation();
                                         shell.split_pane(
                                             pane_id,
                                             SplitDirection::Vertical,
@@ -1633,6 +1647,7 @@ impl AppShell {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|shell, _, _, cx| {
+                                            cx.stop_propagation();
                                             shell.adjust_font_size(-1.0, false, cx);
                                         }),
                                     )
@@ -1646,6 +1661,7 @@ impl AppShell {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|shell, _, _, cx| {
+                                            cx.stop_propagation();
                                             shell.adjust_font_size(0.0, true, cx);
                                         }),
                                     )
@@ -1660,6 +1676,7 @@ impl AppShell {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|shell, _, _, cx| {
+                                            cx.stop_propagation();
                                             shell.adjust_font_size(1.0, false, cx);
                                         }),
                                     )
