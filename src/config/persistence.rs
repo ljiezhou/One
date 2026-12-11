@@ -20,6 +20,14 @@ pub fn load_workspace_from(path: &Path) -> WorkspaceData {
     match fs::read_to_string(path) {
         Ok(content) => match serde_json::from_str::<WorkspaceData>(&content) {
             Ok(mut data) => {
+                // Normalize legacy home-dir-as-root projects into unbound scratch workspaces
+                if let Some(home) = dirs::home_dir() {
+                    for p in &mut data.projects {
+                        if p.root_path.as_deref() == Some(home.as_path()) {
+                            p.root_path = None;
+                        }
+                    }
+                }
                 // Ensure valid active session if projects exist
                 if data.active_session_id.is_none()
                     || data

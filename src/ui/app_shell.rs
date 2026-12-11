@@ -14,7 +14,7 @@ use crate::model::{
     NavDirection, Pane, PaneId, ProjectId, SessionId, SplitDirection, SplitId, SplitNode,
     TerminalId, TerminalStatus, TerminalTab, WorkspaceData,
 };
-use crate::services::git;
+use crate::services::{git, project_detect};
 use crate::terminal::{TerminalView, TerminalViewEvent};
 use crate::ui::rename_input::{RenameInput, RenameInputEvent, RenameTarget};
 use crate::ui::theme::Theme;
@@ -63,6 +63,8 @@ pub struct AppShell {
     pub(crate) last_window_size: (f32, f32),
     pub(crate) ui_wakeup_tx: Sender<TerminalId>,
     pub(crate) dirty_persistence: bool,
+    pub(crate) pending_archive: HashMap<SessionId, (PathBuf, u8)>,
+    pub(crate) suggested_archive: Option<(SessionId, PathBuf)>,
     focus_handle: FocusHandle,
 }
 
@@ -91,7 +93,11 @@ impl AppShell {
 
         let mut git_branches = HashMap::new();
         for p in &data.projects {
-            git_branches.insert(p.id, git::detect_git_branch(&p.root_path));
+            let br = p
+                .root_path
+                .as_deref()
+                .and_then(git::detect_git_branch);
+            git_branches.insert(p.id, br);
         }
 
         let mut shell = Self {
@@ -108,6 +114,8 @@ impl AppShell {
             last_window_size: (1360.0, 860.0),
             ui_wakeup_tx,
             dirty_persistence: false,
+            pending_archive: HashMap::new(),
+            suggested_archive: None,
             focus_handle,
         };
 
@@ -185,11 +193,7 @@ impl AppShell {
                             let v = view.read(cx);
                             let (st, fg) = v.inspect_status();
                             let title = v.latest_title();
-                            let cwd = if tick_count % 3 == 0 {
-                                v.current_cwd()
-                            } else {
-                                None
-                            };
+                            let cwd = v.current_cwd();
                             (st, fg, title, cwd)
                         };
 
@@ -235,10 +239,19 @@ impl AppShell {
                         }
                     }
 
+                    // Auto-archive sessions in unbound projects when terminal `cd`s into a project dir,
+                    // and compute manual 1-click archive suggestion for already-bound projects.
+                    if shell.process_cwd_archiving() {
+                        ui_changed = true;
+                    }
+
                     // Refresh git branches every ~2.8s (pure file read, zero subprocesses)
                     if tick_count % 4 == 0 {
                         for project in &shell.data.projects {
-                            let branch = git::detect_git_branch(&project.root_path);
+                            let branch = project
+                                .root_path
+                                .as_deref()
+                                .and_then(git::detect_git_branch);
                             let entry = shell.git_branches.entry(project.id).or_insert(None);
                             if *entry != branch {
                                 *entry = branch;
@@ -389,6 +402,162 @@ impl AppShell {
     }
 
     // --- Project & Session Operations ---
+
+    /// Inspect active terminals' CWDs to:
+    /// 1. Auto-archive sessions in unbound projects (`root_path == None`) into existing or newly-created projects (debounced ~1.4s).
+    /// 2. Offer a 1-click suggestion pill in the titlebar when a bound project's active session `cd`s into a different project.
+    fn process_cwd_archiving(&mut self) -> bool {
+        let mut changed = false;
+        let existing_roots = self.data.existing_project_roots();
+
+        // 1. Auto-archive unbound project sessions when enabled
+        if self.data.auto_archive {
+            let mut candidates: Vec<(SessionId, PathBuf)> = Vec::new();
+            for project in &self.data.projects {
+                if project.root_path.is_some() {
+                    continue;
+                }
+                for session in &project.sessions {
+                    let mut resolved: Option<PathBuf> = None;
+                    for pane in session.layout.all_panes() {
+                        if let Some(tab) = pane.active_tab() {
+                            if let Some(root) =
+                                project_detect::resolve_project_root(&tab.cwd, &existing_roots)
+                            {
+                                resolved = Some(root);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(root) = resolved {
+                        candidates.push((session.id, root));
+                    } else {
+                        self.pending_archive.remove(&session.id);
+                    }
+                }
+            }
+
+            let mut ready_to_archive: Vec<(SessionId, PathBuf)> = Vec::new();
+            for (sid, root) in candidates {
+                let entry = self
+                    .pending_archive
+                    .entry(sid)
+                    .or_insert_with(|| (root.clone(), 0));
+                if entry.0 == root {
+                    entry.1 = entry.1.saturating_add(1);
+                } else {
+                    *entry = (root.clone(), 1);
+                }
+                if entry.1 >= 2 {
+                    ready_to_archive.push((sid, root));
+                }
+            }
+
+            for (sid, root) in ready_to_archive {
+                self.pending_archive.remove(&sid);
+                if let Some((target_pid, _created)) =
+                    self.data.archive_session_to_path(sid, root.clone())
+                {
+                    let br = git::detect_git_branch(&root);
+                    self.git_branches.insert(target_pid, br);
+                    self.dirty_persistence = true;
+                    changed = true;
+                }
+            }
+        } else if !self.pending_archive.is_empty() {
+            self.pending_archive.clear();
+        }
+
+        // 2. Manual 1-click suggestion for active session when already inside a bound project
+        let next_suggestion = self.data.active_session().and_then(|(proj, session)| {
+            let proj_root = proj.root_path.as_ref()?;
+            let proj_norm = proj_root
+                .canonicalize()
+                .unwrap_or_else(|_| proj_root.clone());
+            let active_tab = session.focused_pane()?.active_tab()?;
+            let resolved = project_detect::resolve_project_root(&active_tab.cwd, &existing_roots)?;
+            let res_norm = resolved.canonicalize().unwrap_or_else(|_| resolved.clone());
+            if res_norm != proj_norm {
+                Some((session.id, resolved))
+            } else {
+                None
+            }
+        });
+        if self.suggested_archive != next_suggestion {
+            self.suggested_archive = next_suggestion;
+            changed = true;
+        }
+
+        changed
+    }
+
+    pub(crate) fn create_blank_project_and_rename(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (project_id, _) = self.data.create_blank_project();
+        self.git_branches.insert(project_id, None);
+        self.ensure_active_session_terminals(window, cx);
+        self.mark_dirty();
+        self.start_rename(RenameTarget::Project(project_id), window, cx);
+    }
+
+    pub(crate) fn open_bind_project_dir_picker(
+        &mut self,
+        project_id: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(SharedString::from("绑定项目目录")),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update_in(cx, |shell, _window, cx| {
+                        shell
+                            .data
+                            .bind_project_path(project_id, Some(path.clone()));
+                        shell
+                            .git_branches
+                            .insert(project_id, git::detect_git_branch(&path));
+                        shell.mark_dirty();
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn archive_session_to_suggested(
+        &mut self,
+        session_id: SessionId,
+        target_root: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((target_pid, _)) = self
+            .data
+            .archive_session_to_path(session_id, target_root.clone())
+        {
+            self.git_branches
+                .insert(target_pid, git::detect_git_branch(&target_root));
+            self.suggested_archive = None;
+            self.mark_dirty();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_auto_archive(&mut self, cx: &mut Context<Self>) {
+        self.data.auto_archive = !self.data.auto_archive;
+        self.pending_archive.clear();
+        self.mark_dirty();
+        cx.notify();
+    }
 
     pub(crate) fn open_add_project_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
@@ -592,7 +761,7 @@ impl AppShell {
                     return tab.cwd.clone();
                 }
             }
-            return project.root_path.clone();
+            return project.effective_root();
         }
         dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
     }
@@ -725,7 +894,7 @@ impl AppShell {
             if session_became_empty {
                 // Replace with a clean shell tab so the session stays ready
                 if let Some((project, _)) = self.data.active_session() {
-                    let root = project.root_path.clone();
+                    let root = project.effective_root();
                     let name = root
                         .file_name()
                         .and_then(|s| s.to_str())
@@ -1007,6 +1176,7 @@ impl AppShell {
 
         let sidebar_hidden = self.data.sidebar_hidden;
         let font_size_label = format!("{:.1}", self.data.font_size);
+        let suggestion = self.suggested_archive.clone();
 
         div()
             .id("titlebar")
@@ -1103,6 +1273,36 @@ impl AppShell {
                                         .text_color(self.theme.text_secondary)
                                         .child(session_title),
                                 ),
+                        )
+                    })
+                    .when_some(suggestion, |el, (sid, target_root)| {
+                        let target_name = target_root
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("项目")
+                            .to_string();
+                        el.child(
+                            div()
+                                .id("tb-archive-suggestion")
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(self.theme.accent_soft)
+                                .hover(|s| s.bg(self.theme.project_row_hover))
+                                .cursor(CursorStyle::PointingHand)
+                                .text_size(px(11.0))
+                                .text_color(self.theme.accent)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |shell, _, _, cx| {
+                                        shell.archive_session_to_suggested(
+                                            sid,
+                                            target_root.clone(),
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(format!("↪ 归档到 {}", target_name)),
                         )
                     }),
             )

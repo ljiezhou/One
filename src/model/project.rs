@@ -15,6 +15,10 @@ pub fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+fn default_home_dir() -> PathBuf {
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Session {
     pub id: SessionId,
@@ -26,14 +30,15 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn new(title: impl Into<String>, root_path: PathBuf) -> Self {
+    pub fn new(title: impl Into<String>, initial_cwd: PathBuf) -> Self {
         let now = now_unix_secs();
-        let tab_title = root_path
+        let tab_title = initial_cwd
             .file_name()
             .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
             .unwrap_or("shell")
             .to_string();
-        let pane = Pane::new(TerminalTab::new(root_path, tab_title));
+        let pane = Pane::new(TerminalTab::new(initial_cwd, tab_title));
         let focused_pane_id = pane.id;
         Self {
             id: Uuid::new_v4(),
@@ -72,14 +77,16 @@ impl Session {
 pub struct Project {
     pub id: ProjectId,
     pub name: String,
-    pub root_path: PathBuf,
+    #[serde(default)]
+    pub root_path: Option<PathBuf>,
     #[serde(default)]
     pub collapsed: bool,
     pub sessions: Vec<Session>,
 }
 
 impl Project {
-    pub fn new(root_path: PathBuf) -> Self {
+    /// Create a project bound to a concrete directory.
+    pub fn new_with_path(root_path: PathBuf) -> Self {
         let name = root_path
             .file_name()
             .and_then(|s| s.to_str())
@@ -90,10 +97,43 @@ impl Project {
         Self {
             id: Uuid::new_v4(),
             name,
-            root_path,
+            root_path: Some(root_path),
             collapsed: false,
             sessions: vec![first_session],
         }
+    }
+
+    /// Create a bound project with no initial session (used when archiving an existing session).
+    pub fn new_empty_with_path(root_path: PathBuf) -> Self {
+        let name = root_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Workspace")
+            .to_string();
+        Self {
+            id: Uuid::new_v4(),
+            name,
+            root_path: Some(root_path),
+            collapsed: false,
+            sessions: Vec::new(),
+        }
+    }
+
+    /// Create a lightweight unbound project/group (starts terminals in `~`, no directory required).
+    pub fn new_unbound(name: impl Into<String>) -> Self {
+        let first_session = Session::new("新会话", default_home_dir());
+        Self {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            root_path: None,
+            collapsed: false,
+            sessions: vec![first_session],
+        }
+    }
+
+    pub fn effective_root(&self) -> PathBuf {
+        self.root_path.clone().unwrap_or_else(default_home_dir)
     }
 
     pub fn add_session(&mut self, title: Option<String>) -> &Session {
@@ -104,7 +144,7 @@ impl Project {
                 format!("会话 {}", self.sessions.len() + 1)
             }
         });
-        let session = Session::new(title, self.root_path.clone());
+        let session = Session::new(title, self.effective_root());
         self.collapsed = false;
         self.sessions.insert(0, session);
         &self.sessions[0]
@@ -121,6 +161,8 @@ pub struct WorkspaceData {
     pub sidebar_hidden: bool,
     #[serde(default = "default_font_size")]
     pub font_size: f32,
+    #[serde(default = "default_auto_archive")]
+    pub auto_archive: bool,
 }
 
 fn default_sidebar_width() -> f32 {
@@ -131,10 +173,13 @@ fn default_font_size() -> f32 {
     13.5
 }
 
+fn default_auto_archive() -> bool {
+    true
+}
+
 impl Default for WorkspaceData {
     fn default() -> Self {
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
-        let default_project = Project::new(home);
+        let default_project = Project::new_unbound("自由工作区");
         let active_session_id = default_project.sessions.first().map(|s| s.id);
         Self {
             projects: vec![default_project],
@@ -142,6 +187,7 @@ impl Default for WorkspaceData {
             sidebar_width: default_sidebar_width(),
             sidebar_hidden: false,
             font_size: default_font_size(),
+            auto_archive: true,
         }
     }
 }
@@ -180,8 +226,37 @@ impl WorkspaceData {
         self.find_session_mut(id)
     }
 
+    pub fn existing_project_roots(&self) -> Vec<PathBuf> {
+        self.projects
+            .iter()
+            .filter_map(|p| p.root_path.clone())
+            .collect()
+    }
+
+    /// Minimalist creation: create an unbound project immediately without forcing a folder dialog.
+    pub fn create_blank_project(&mut self) -> (ProjectId, SessionId) {
+        let default_name = {
+            let count = self.projects.iter().filter(|p| p.root_path.is_none()).count();
+            if count == 0 {
+                "新项目".to_string()
+            } else {
+                format!("新项目 {}", count + 1)
+            }
+        };
+        let project = Project::new_unbound(default_name);
+        let project_id = project.id;
+        let session_id = project.sessions[0].id;
+        self.projects.push(project);
+        self.active_session_id = Some(session_id);
+        (project_id, session_id)
+    }
+
     pub fn add_or_focus_project(&mut self, root_path: PathBuf) -> (ProjectId, SessionId) {
-        if let Some(existing) = self.projects.iter_mut().find(|p| p.root_path == root_path) {
+        if let Some(existing) = self
+            .projects
+            .iter_mut()
+            .find(|p| p.root_path.as_deref() == Some(root_path.as_path()))
+        {
             existing.collapsed = false;
             let project_id = existing.id;
             let session_id = if let Some(s) = existing.sessions.first() {
@@ -193,12 +268,98 @@ impl WorkspaceData {
             return (project_id, session_id);
         }
 
-        let project = Project::new(root_path);
+        let project = Project::new_with_path(root_path);
         let project_id = project.id;
         let session_id = project.sessions[0].id;
         self.projects.push(project);
         self.active_session_id = Some(session_id);
         (project_id, session_id)
+    }
+
+    /// Bind or update a project's directory.
+    pub fn bind_project_path(&mut self, project_id: ProjectId, path: Option<PathBuf>) {
+        if let Some(project) = self.projects.iter_mut().find(|p| p.id == project_id) {
+            // If project still has a generic placeholder name, update it to the bound directory's name
+            if let Some(ref p) = path {
+                if project.name == "新项目"
+                    || project.name.starts_with("新项目 ")
+                    || project.name == "自由工作区"
+                {
+                    if let Some(dir_name) = p.file_name().and_then(|s| s.to_str()) {
+                        if !dir_name.is_empty() {
+                            project.name = dir_name.to_string();
+                        }
+                    }
+                }
+            }
+            project.root_path = path;
+        }
+    }
+
+    /// Archive `session_id` into an existing project matching `target_root`,
+    /// or auto-create a new bound project for `target_root` and move the session there.
+    /// Returns `Some((target_project_id, created_new_project))`.
+    pub fn archive_session_to_path(
+        &mut self,
+        session_id: SessionId,
+        target_root: PathBuf,
+    ) -> Option<(ProjectId, bool)> {
+        let target_norm = target_root
+            .canonicalize()
+            .unwrap_or_else(|_| target_root.clone());
+
+        // Locate current owner project
+        let (src_proj_idx, sess_idx) = self.projects.iter().enumerate().find_map(|(pi, p)| {
+            p.sessions
+                .iter()
+                .position(|s| s.id == session_id)
+                .map(|si| (pi, si))
+        })?;
+
+        // Already in the matching project? Nothing to do.
+        if let Some(src_root) = &self.projects[src_proj_idx].root_path {
+            let src_norm = src_root.canonicalize().unwrap_or_else(|_| src_root.clone());
+            if src_norm == target_norm {
+                return None;
+            }
+        }
+
+        // Check if a project already exists for `target_root`
+        let existing_target_idx = self.projects.iter().position(|p| {
+            p.root_path.as_ref().is_some_and(|r| {
+                let rn = r.canonicalize().unwrap_or_else(|_| r.clone());
+                rn == target_norm
+            })
+        });
+
+        // Remove session from source project (preserving all TerminalIds & layout!)
+        let mut session = self.projects[src_proj_idx].sessions.remove(sess_idx);
+        session.touch();
+
+        let (target_project_id, created_new) = if let Some(target_idx) = existing_target_idx {
+            let target = &mut self.projects[target_idx];
+            target.collapsed = false;
+            target.sessions.insert(0, session);
+            (target.id, false)
+        } else {
+            let mut new_project = Project::new_empty_with_path(target_root);
+            let new_pid = new_project.id;
+            new_project.sessions.push(session);
+            self.projects.push(new_project);
+            (new_pid, true)
+        };
+
+        // Keep default "自由工作区" around for future scratch terminals,
+        // but clean up temporary empty unbound "新项目" placeholders so sidebar stays neat.
+        let remove_empty_placeholder = self.projects.len() > 1
+            && self.projects[src_proj_idx].root_path.is_none()
+            && self.projects[src_proj_idx].sessions.is_empty()
+            && self.projects[src_proj_idx].name != "自由工作区";
+        if remove_empty_placeholder {
+            self.projects.remove(src_proj_idx);
+        }
+
+        Some((target_project_id, created_new))
     }
 
     /// Remove a session and return all terminal IDs that belonged to it.
@@ -254,5 +415,33 @@ impl WorkspaceData {
         } else {
             format!("{}天", diff / 86400)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_session_creates_new_project_then_merges_into_existing() {
+        let mut data = WorkspaceData::default();
+        let inbox_id = data.projects[0].id;
+        let s1 = data.projects[0].sessions[0].id;
+        let s2 = data.projects[0].add_session(Some("任务2".into())).id;
+
+        let target = PathBuf::from("/tmp/one_test_proj_a");
+        // First session creates new bound project
+        let (proj_id, created) = data.archive_session_to_path(s1, target.clone()).unwrap();
+        assert!(created);
+        assert_ne!(proj_id, inbox_id);
+        assert_eq!(data.projects.len(), 2);
+
+        // Second session archives into the SAME existing project
+        let (proj_id_2, created_2) = data.archive_session_to_path(s2, target).unwrap();
+        assert!(!created_2);
+        assert_eq!(proj_id_2, proj_id);
+        assert_eq!(data.projects.len(), 2);
+        let target_proj = data.projects.iter().find(|p| p.id == proj_id).unwrap();
+        assert_eq!(target_proj.sessions.len(), 2);
     }
 }

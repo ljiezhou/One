@@ -40,7 +40,8 @@ impl AppShell {
                 let project_id = project.id;
                 let collapsed = project.collapsed;
                 let project_name = project.name.clone();
-                let short_path = short_display_path(&project.root_path);
+                let short_path = project.root_path.as_deref().map(short_display_path);
+                let has_bound_path = project.root_path.is_some();
                 let branch = self.git_branches.get(&project_id).cloned().flatten();
                 let session_count = project.sessions.len();
                 let is_renaming_project = renaming_target == Some(RenameTarget::Project(project_id));
@@ -376,6 +377,39 @@ impl AppShell {
                                             .child(
                                                 div()
                                                     .id(SharedString::from(format!(
+                                                        "bind-dir-{}",
+                                                        project_id
+                                                    )))
+                                                    .w(px(20.0))
+                                                    .h(px(20.0))
+                                                    .rounded(px(5.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(10.5))
+                                                    .text_color(if has_bound_path {
+                                                        self.theme.text_secondary
+                                                    } else {
+                                                        self.theme.text_muted
+                                                    })
+                                                    .hover(|s| {
+                                                        s.bg(self.theme.sidebar_bg)
+                                                            .text_color(self.theme.accent)
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |shell, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            shell.open_bind_project_dir_picker(
+                                                                project_id, window, cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child("📁"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
                                                         "rename-proj-{}",
                                                         project_id
                                                     )))
@@ -468,16 +502,18 @@ impl AppShell {
                                             }),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .pl(px(18.0))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .text_size(px(10.5))
-                                    .text_color(self.theme.text_muted)
-                                    .child(short_path),
-                            ),
+                            .when_some(short_path, |el, sp| {
+                                el.child(
+                                    div()
+                                        .pl(px(18.0))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(10.5))
+                                        .text_color(self.theme.text_muted)
+                                        .child(sp),
+                                )
+                            }),
                     )
                     .when(!collapsed, |el| {
                         el.child(
@@ -532,10 +568,10 @@ impl AppShell {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|shell, _, window, cx| {
-                                    shell.open_add_project_picker(window, cx);
+                                    shell.create_blank_project_and_rename(window, cx);
                                 }),
                             )
-                            .child("+ 添加项目"),
+                            .child("+ 新建项目"),
                     ),
             )
             .child(
@@ -550,7 +586,7 @@ impl AppShell {
             )
             .child(
                 div()
-                    .px(px(12.0))
+                    .px(px(10.0))
                     .py(px(7.0))
                     .border_t_1()
                     .border_color(self.theme.border)
@@ -559,8 +595,37 @@ impl AppShell {
                     .justify_between()
                     .text_size(px(10.5))
                     .text_color(self.theme.text_muted)
-                    .child("⌘D 分屏 · ⌘T 新标签")
-                    .child("⌘O 添加项目"),
+                    .child("⌘D 分屏 · ⌘O 导目录")
+                    .child(
+                        div()
+                            .id("toggle-auto-archive")
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .cursor(CursorStyle::PointingHand)
+                            .bg(if self.data.auto_archive {
+                                self.theme.accent_soft
+                            } else {
+                                self.theme.project_row_bg
+                            })
+                            .text_color(if self.data.auto_archive {
+                                self.theme.accent
+                            } else {
+                                self.theme.text_muted
+                            })
+                            .hover(|s| s.bg(self.theme.project_row_hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|shell, _, _, cx| {
+                                    shell.toggle_auto_archive(cx);
+                                }),
+                            )
+                            .child(if self.data.auto_archive {
+                                "自动归档: 开"
+                            } else {
+                                "自动归档: 关"
+                            }),
+                    ),
             )
     }
 }
