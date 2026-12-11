@@ -17,6 +17,8 @@ parking_lot = "0.12"
 crossbeam-channel = "0.5"
 unicode-width = "0.2"
 rusqlite = { version = "0.44", default-features = false }
+raw-window-handle = "0.6"
+wry = { version = "0.58", default-features = false, features = ["os-webview"] }
 
 [profile.release]
 opt-level = 3

@@ -151,6 +151,32 @@ impl Project {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LinkOpenMode {
+    #[default]
+    Ask,
+    InApp,
+    External,
+}
+
+impl LinkOpenMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            LinkOpenMode::Ask => "链接: 询问",
+            LinkOpenMode::InApp => "链接: 内置",
+            LinkOpenMode::External => "链接: 外部",
+        }
+    }
+
+    pub fn cycle(self) -> Self {
+        match self {
+            LinkOpenMode::Ask => LinkOpenMode::InApp,
+            LinkOpenMode::InApp => LinkOpenMode::External,
+            LinkOpenMode::External => LinkOpenMode::Ask,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkspaceData {
     pub projects: Vec<Project>,
@@ -163,6 +189,8 @@ pub struct WorkspaceData {
     pub font_size: f32,
     #[serde(default = "default_auto_archive")]
     pub auto_archive: bool,
+    #[serde(default)]
+    pub link_open_mode: LinkOpenMode,
 }
 
 fn default_sidebar_width() -> f32 {
@@ -188,6 +216,7 @@ impl Default for WorkspaceData {
             sidebar_hidden: false,
             font_size: default_font_size(),
             auto_archive: true,
+            link_open_mode: LinkOpenMode::Ask,
         }
     }
 }

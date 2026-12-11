@@ -47,6 +47,7 @@ impl AppShell {
         let pane_tab_count = pane.tabs.len();
         let active_tab_id = pane.active_tab().map(|t| t.id);
         let active_terminal = active_tab_id.and_then(|id| self.terminals.get(&id).cloned());
+        let active_browser = active_tab_id.and_then(|id| self.browsers.get(&id).cloned());
         let has_active_drag = cx.has_active_drag();
         let accent = self.theme.accent;
         let dock_fill = rgba(0x5b82f6, 0.24);
@@ -59,8 +60,13 @@ impl AppShell {
             .map(|(idx, tab)| {
                 let tab_id = tab.id;
                 let is_active_tab = idx == pane.active_tab;
+                let is_browser = tab.is_browser();
                 let status = self.terminal_status(tab_id);
-                let dot_color = self.status_color(status);
+                let dot_color = if is_browser {
+                    self.theme.accent
+                } else {
+                    self.status_color(status)
+                };
                 let title = tab.display_title().to_string();
                 let drag_title = title.clone();
                 let drag_theme = preview_theme.clone();
@@ -328,7 +334,7 @@ impl AppShell {
                     ),
             )
             .child(
-                // Active Terminal Body + dynamic 5-Zone Docking Overlay while dragging any Tab
+                // Active Terminal or Embedded Browser Body + dynamic 5-Zone Docking Overlay while dragging any Tab
                 div()
                     .relative()
                     .flex_1()
@@ -336,6 +342,7 @@ impl AppShell {
                     .w_full()
                     .overflow_hidden()
                     .when_some(active_terminal, |el, term| el.child(term))
+                    .when_some(active_browser, |el, browser| el.child(browser))
                     .when(has_active_drag, |el| {
                         el.child(self.render_dock_overlay(pane_id, pane_tab_count, cx))
                     }),

@@ -856,9 +856,27 @@ impl AppShell {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .text_size(px(10.5))
+                    .gap(px(4.0))
+                    .text_size(px(10.0))
                     .text_color(self.theme.text_muted)
-                    .child("⌘D 分屏 · ⌘O 导目录")
+                    .child(
+                        div()
+                            .id("toggle-link-mode")
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .cursor(CursorStyle::PointingHand)
+                            .bg(self.theme.project_row_bg)
+                            .text_color(self.theme.text_secondary)
+                            .hover(|s| s.bg(self.theme.project_row_hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|shell, _, _, cx| {
+                                    shell.cycle_link_open_mode(cx);
+                                }),
+                            )
+                            .child(self.data.link_open_mode.label()),
+                    )
                     .child(
                         div()
                             .id("toggle-auto-archive")

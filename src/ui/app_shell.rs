@@ -4,19 +4,20 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, bounded};
 use gpui::{
-    App, Context, CursorStyle, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions,
-    SharedString, Subscription, Window, div, prelude::*, px,
+    App, ClipboardItem, Context, CursorStyle, Entity, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PathPromptOptions, SharedString, Subscription, Window, div, prelude::*, px,
 };
 
 use crate::config::{AppConfig, persistence};
 use crate::model::{
-    DockZone, NavDirection, Pane, PaneId, ProjectId, SessionId, SplitDirection, SplitId, SplitNode,
-    TerminalId, TerminalStatus, TerminalTab, WorkspaceData,
+    DockZone, LinkOpenMode, NavDirection, Pane, PaneId, ProjectId, SessionId, SplitDirection,
+    SplitId, SplitNode, TabKind, TerminalId, TerminalStatus, TerminalTab, WorkspaceData,
 };
 use crate::services::ai_conversations::{self, AiConversationItem, ProjectAiSummary};
 use crate::services::{git, project_detect};
 use crate::terminal::{TerminalView, TerminalViewEvent};
+use crate::ui::browser_view::{self, BrowserView};
 use crate::ui::rename_input::{RenameInput, RenameInputEvent, RenameTarget};
 use crate::ui::theme::Theme;
 
@@ -55,6 +56,7 @@ pub struct AppShell {
     pub(crate) config: AppConfig,
     pub(crate) theme: Theme,
     pub(crate) terminals: HashMap<TerminalId, Entity<TerminalView>>,
+    pub(crate) browsers: HashMap<TerminalId, Entity<BrowserView>>,
     pub(crate) terminal_subs: HashMap<TerminalId, Subscription>,
     pub(crate) terminal_meta: HashMap<TerminalId, RuntimeTerminalMeta>,
     pub(crate) git_branches: HashMap<ProjectId, Option<String>>,
@@ -66,6 +68,7 @@ pub struct AppShell {
     pub(crate) dirty_persistence: bool,
     pub(crate) pending_archive: HashMap<SessionId, (PathBuf, u8)>,
     pub(crate) suggested_archive: Option<(SessionId, PathBuf)>,
+    pub(crate) pending_link: Option<String>,
     pub(crate) ai_summaries: HashMap<ProjectId, ProjectAiSummary>,
     pub(crate) ai_drawer_expanded: HashSet<ProjectId>,
     focus_handle: FocusHandle,
@@ -108,6 +111,7 @@ impl AppShell {
             config,
             theme,
             terminals: HashMap::new(),
+            browsers: HashMap::new(),
             terminal_subs: HashMap::new(),
             terminal_meta: HashMap::new(),
             git_branches,
@@ -119,6 +123,7 @@ impl AppShell {
             dirty_persistence: false,
             pending_archive: HashMap::new(),
             suggested_archive: None,
+            pending_link: None,
             ai_summaries: HashMap::new(),
             ai_drawer_expanded: HashSet::new(),
             focus_handle,
@@ -245,6 +250,37 @@ impl AppShell {
                         }
                     }
 
+                    // Sync embedded browser page titles & current URLs back into tab headers
+                    let browser_ids: Vec<TerminalId> = shell.browsers.keys().copied().collect();
+                    for bid in browser_ids {
+                        let Some(bview) = shell.browsers.get(&bid).cloned() else {
+                            continue;
+                        };
+                        let (b_title, b_url) = {
+                            let bv = bview.read(cx);
+                            (bv.latest_title(), bv.url())
+                        };
+                        for project in &mut shell.data.projects {
+                            for session in &mut project.sessions {
+                                if let Some(tab) = session.layout.find_tab_mut(bid) {
+                                    if let Some(ref title) = b_title {
+                                        let short = truncate_chars(title, 26);
+                                        if tab.title != short {
+                                            tab.title = short;
+                                            ui_changed = true;
+                                        }
+                                    }
+                                    if let TabKind::Browser { url } = &mut tab.kind {
+                                        if *url != b_url {
+                                            *url = b_url.clone();
+                                            shell.dirty_persistence = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // Auto-archive sessions in unbound projects when terminal `cd`s into a project dir,
                     // and compute manual 1-click archive suggestion for already-bound projects.
                     if shell.process_cwd_archiving() {
@@ -308,8 +344,21 @@ impl AppShell {
     pub(crate) fn ensure_terminal_spawned(
         &mut self,
         tab: &TerminalTab,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let TabKind::Browser { url } = &tab.kind {
+            if self.browsers.contains_key(&tab.id) {
+                return;
+            }
+            let id = tab.id;
+            let url = url.clone();
+            let theme = self.theme.clone();
+            let entity = cx.new(|_| BrowserView::new(id, url, theme));
+            self.browsers.insert(id, entity);
+            return;
+        }
+
         if self.terminals.contains_key(&tab.id) {
             return;
         }
@@ -337,10 +386,13 @@ impl AppShell {
             .expect("failed to spawn terminal PTY")
         });
 
-        let sub = cx.subscribe(&entity, |shell, _, event: &TerminalViewEvent, cx| {
+        let sub = cx.subscribe_in(&entity, window, |shell, _, event: &TerminalViewEvent, window, cx| {
             match event {
                 TerminalViewEvent::Clicked(term_id) => {
                     shell.on_terminal_clicked(*term_id, cx);
+                }
+                TerminalViewEvent::LinkClicked { url, alt_pressed } => {
+                    shell.on_terminal_link_clicked(url.clone(), *alt_pressed, window, cx);
                 }
             }
         });
@@ -351,7 +403,7 @@ impl AppShell {
 
     pub(crate) fn ensure_active_session_terminals(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let tabs_to_spawn: Vec<TerminalTab> = self
@@ -368,11 +420,15 @@ impl AppShell {
             .unwrap_or_default();
 
         for tab in tabs_to_spawn {
-            self.ensure_terminal_spawned(&tab, cx);
+            self.ensure_terminal_spawned(&tab, window, cx);
         }
     }
 
     pub(crate) fn focus_active_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Ensure any native WKWebView releases AppKit firstResponder back to GPUI
+        for browser in self.browsers.values() {
+            browser.read(cx).release_focus_to_parent();
+        }
         if let Some((_, session)) = self.data.active_session() {
             if let Some(term_id) = session.active_terminal_id() {
                 if let Some(view) = self.terminals.get(&term_id).cloned() {
@@ -388,6 +444,9 @@ impl AppShell {
     }
 
     fn on_terminal_clicked(&mut self, terminal_id: TerminalId, cx: &mut Context<Self>) {
+        for browser in self.browsers.values() {
+            browser.read(cx).release_focus_to_parent();
+        }
         let mut changed = false;
         if let Some(session) = self.data.active_session_mut() {
             for pane in session.layout.all_panes() {
@@ -411,6 +470,96 @@ impl AppShell {
             self.mark_dirty();
             cx.notify();
         }
+    }
+
+    fn on_terminal_link_clicked(
+        &mut self,
+        url: String,
+        alt_pressed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if url.starts_with("file://") {
+            if let Some(path) = ai_conversations::file_uri_to_path(&url) {
+                browser_view::reveal_local_path(&path);
+            } else {
+                browser_view::open_in_system_default(&url);
+            }
+            return;
+        }
+
+        if url.starts_with("http://") || url.starts_with("https://") {
+            match (self.data.link_open_mode, alt_pressed) {
+                (LinkOpenMode::InApp, false) | (LinkOpenMode::External, true) => {
+                    self.open_url_in_app_browser(url, window, cx);
+                }
+                (LinkOpenMode::External, false) | (LinkOpenMode::InApp, true) => {
+                    browser_view::open_in_system_default(&url);
+                }
+                (LinkOpenMode::Ask, _) => {
+                    self.pending_link = Some(url);
+                    cx.notify();
+                }
+            }
+            return;
+        }
+
+        browser_view::open_in_system_default(&url);
+    }
+
+    pub(crate) fn open_url_in_app_browser(
+        &mut self,
+        url: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_link = None;
+        let browser_tab = TerminalTab::new_browser(url.clone());
+        let tab_clone = browser_tab.clone();
+
+        // Reuse an existing browser pane in the current session if one exists (like Image 2);
+        // otherwise split the focused pane horizontally to the right!
+        let existing_browser_pane = self.data.active_session().and_then(|(_, session)| {
+            session
+                .layout
+                .all_panes()
+                .into_iter()
+                .find(|p| p.tabs.iter().any(|t| t.is_browser()))
+                .map(|p| p.id)
+        });
+
+        if let Some(browser_pane_id) = existing_browser_pane {
+            if let Some(session) = self.data.active_session_mut() {
+                if let Some(pane) = session.layout.pane_mut(browser_pane_id) {
+                    pane.add_tab(browser_tab);
+                }
+                session.focused_pane_id = browser_pane_id;
+                session.touch();
+            }
+        } else {
+            let new_pane = Pane::new(browser_tab);
+            let new_pane_id = new_pane.id;
+            if let Some(session) = self.data.active_session_mut() {
+                let target_pane = session.focused_pane_id;
+                if session
+                    .layout
+                    .split_pane(target_pane, SplitDirection::Horizontal, new_pane)
+                {
+                    session.focused_pane_id = new_pane_id;
+                    session.touch();
+                }
+            }
+        }
+
+        self.ensure_terminal_spawned(&tab_clone, window, cx);
+        self.mark_dirty();
+        cx.notify();
+    }
+
+    pub(crate) fn cycle_link_open_mode(&mut self, cx: &mut Context<Self>) {
+        self.data.link_open_mode = self.data.link_open_mode.cycle();
+        self.mark_dirty();
+        cx.notify();
     }
 
     // --- Project & Session Operations ---
@@ -658,7 +807,7 @@ impl AppShell {
             session.touch();
         }
 
-        self.ensure_terminal_spawned(&tab_clone, cx);
+        self.ensure_terminal_spawned(&tab_clone, window, cx);
         self.focus_active_terminal(window, cx);
         self.mark_dirty();
         cx.notify();
@@ -841,6 +990,7 @@ impl AppShell {
         let removed_terms = self.data.remove_session(session_id);
         for tid in removed_terms {
             self.terminals.remove(&tid);
+            self.browsers.remove(&tid);
             self.terminal_subs.remove(&tid);
             self.terminal_meta.remove(&tid);
         }
@@ -868,6 +1018,7 @@ impl AppShell {
         let removed_terms = self.data.remove_project(project_id);
         for tid in removed_terms {
             self.terminals.remove(&tid);
+            self.browsers.remove(&tid);
             self.terminal_subs.remove(&tid);
             self.terminal_meta.remove(&tid);
         }
@@ -884,12 +1035,16 @@ impl AppShell {
         if let Some((project, session)) = self.data.active_session() {
             if let Some(pane) = session.layout.pane(pane_id) {
                 if let Some(tab) = pane.active_tab() {
-                    if let Some(view) = self.terminals.get(&tab.id) {
-                        if let Some(live_cwd) = view.read(cx).current_cwd() {
-                            return live_cwd;
+                    if !tab.is_browser() {
+                        if let Some(view) = self.terminals.get(&tab.id) {
+                            if let Some(live_cwd) = view.read(cx).current_cwd() {
+                                return live_cwd;
+                            }
+                        }
+                        if tab.cwd.is_dir() {
+                            return tab.cwd.clone();
                         }
                     }
-                    return tab.cwd.clone();
                 }
             }
             return project.effective_root();
@@ -955,7 +1110,7 @@ impl AppShell {
             }
             session.touch();
         }
-        self.ensure_terminal_spawned(&tab_clone, cx);
+        self.ensure_terminal_spawned(&tab_clone, window, cx);
         self.focus_active_terminal(window, cx);
         self.mark_dirty();
         cx.notify();
@@ -985,7 +1140,7 @@ impl AppShell {
                 session.touch();
             }
         }
-        self.ensure_terminal_spawned(&tab_clone, cx);
+        self.ensure_terminal_spawned(&tab_clone, window, cx);
         self.focus_active_terminal(window, cx);
         self.mark_dirty();
         cx.notify();
@@ -1059,6 +1214,7 @@ impl AppShell {
             }
         }
         self.terminals.remove(&tab_id);
+        self.browsers.remove(&tab_id);
         self.terminal_subs.remove(&tab_id);
         self.terminal_meta.remove(&tab_id);
 
@@ -1685,6 +1841,184 @@ impl AppShell {
                     ),
             )
     }
+    fn render_link_action_bar(&self, url: String, cx: &mut Context<Self>) -> impl IntoElement {
+        let u_in_app = url.clone();
+        let u_ext = url.clone();
+        let u_always_in = url.clone();
+        let u_always_ext = url.clone();
+        let u_copy = url.clone();
+
+        div()
+            .id("link-action-bar")
+            .h(px(34.0))
+            .w_full()
+            .px(px(12.0))
+            .bg(self.theme.session_row_active)
+            .border_b_1()
+            .border_color(self.theme.accent)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(self.theme.accent)
+                            .child("打开链接:"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(11.5))
+                            .text_color(self.theme.text_primary)
+                            .child(url),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .id("link-open-in-app")
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .bg(self.theme.accent)
+                            .hover(|s| s.opacity(0.9))
+                            .cursor(CursorStyle::PointingHand)
+                            .text_size(px(11.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(self.theme.app_bg)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |shell, _, window, cx| {
+                                    shell.open_url_in_app_browser(u_in_app.clone(), window, cx);
+                                }),
+                            )
+                            .child("在 One 内置打开"),
+                    )
+                    .child(
+                        div()
+                            .id("link-open-external")
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .bg(self.theme.project_row_bg)
+                            .hover(|s| s.bg(self.theme.project_row_hover))
+                            .cursor(CursorStyle::PointingHand)
+                            .text_size(px(11.0))
+                            .text_color(self.theme.text_primary)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |shell, _, _, cx| {
+                                    shell.pending_link = None;
+                                    browser_view::open_in_system_default(&u_ext);
+                                    cx.notify();
+                                }),
+                            )
+                            .child("默认浏览器打开"),
+                    )
+                    .child(
+                        div()
+                            .id("link-always-in-app")
+                            .px(px(7.0))
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .bg(self.theme.sidebar_bg)
+                            .hover(|s| s.bg(self.theme.project_row_hover))
+                            .cursor(CursorStyle::PointingHand)
+                            .text_size(px(10.5))
+                            .text_color(self.theme.text_secondary)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |shell, _, window, cx| {
+                                    shell.data.link_open_mode = LinkOpenMode::InApp;
+                                    shell.open_url_in_app_browser(u_always_in.clone(), window, cx);
+                                }),
+                            )
+                            .child("始终内置"),
+                    )
+                    .child(
+                        div()
+                            .id("link-always-external")
+                            .px(px(7.0))
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .bg(self.theme.sidebar_bg)
+                            .hover(|s| s.bg(self.theme.project_row_hover))
+                            .cursor(CursorStyle::PointingHand)
+                            .text_size(px(10.5))
+                            .text_color(self.theme.text_secondary)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |shell, _, _, cx| {
+                                    shell.data.link_open_mode = LinkOpenMode::External;
+                                    shell.pending_link = None;
+                                    shell.mark_dirty();
+                                    browser_view::open_in_system_default(&u_always_ext);
+                                    cx.notify();
+                                }),
+                            )
+                            .child("始终外部"),
+                    )
+                    .child(
+                        div()
+                            .id("link-copy-url")
+                            .px(px(7.0))
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .bg(self.theme.sidebar_bg)
+                            .hover(|s| s.bg(self.theme.project_row_hover))
+                            .cursor(CursorStyle::PointingHand)
+                            .text_size(px(10.5))
+                            .text_color(self.theme.text_muted)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |shell, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(u_copy.clone()));
+                                    shell.pending_link = None;
+                                    cx.notify();
+                                }),
+                            )
+                            .child("复制"),
+                    )
+                    .child(
+                        div()
+                            .id("link-dismiss")
+                            .px(px(5.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .cursor(CursorStyle::PointingHand)
+                            .text_size(px(12.0))
+                            .text_color(self.theme.text_muted)
+                            .hover(|s| s.text_color(self.theme.text_primary))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|shell, _, _, cx| {
+                                    shell.pending_link = None;
+                                    cx.notify();
+                                }),
+                            )
+                            .child("×"),
+                    ),
+            )
+    }
 }
 
 impl Render for AppShell {
@@ -1692,8 +2026,18 @@ impl Render for AppShell {
         let viewport = window.viewport_size();
         self.last_window_size = (f32::from(viewport.width), f32::from(viewport.height));
 
+        // Hide any native WKWebViews that are not in the active visible tabs or while dragging tabs/projects
+        let visible_ids = self.visible_terminal_ids();
+        let hide_all_webviews = cx.has_active_drag();
+        for (bid, bview) in &self.browsers {
+            if hide_all_webviews || !visible_ids.contains(bid) {
+                bview.update(cx, |b, _| b.set_hidden());
+            }
+        }
+
         let sidebar_hidden = self.data.sidebar_hidden;
         let sidebar_width = self.data.sidebar_width;
+        let pending_link = self.pending_link.clone();
 
         div()
             .id("app-root")
@@ -1707,6 +2051,9 @@ impl Render for AppShell {
             .on_mouse_move(cx.listener(Self::handle_global_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_global_mouse_up))
             .child(self.render_titlebar(cx))
+            .when_some(pending_link, |el, url| {
+                el.child(self.render_link_action_bar(url, cx))
+            })
             .child(
                 div()
                     .flex_1()

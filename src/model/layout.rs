@@ -31,6 +31,13 @@ pub enum DockZone {
     Center,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TabKind {
+    #[default]
+    Terminal,
+    Browser { url: String },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TerminalTab {
     pub id: TerminalId,
@@ -38,6 +45,8 @@ pub struct TerminalTab {
     #[serde(default)]
     pub custom_title: Option<String>,
     pub cwd: PathBuf,
+    #[serde(default)]
+    pub kind: TabKind,
 }
 
 impl TerminalTab {
@@ -47,7 +56,31 @@ impl TerminalTab {
             title: title.into(),
             custom_title: None,
             cwd,
+            kind: TabKind::Terminal,
         }
+    }
+
+    pub fn new_browser(url: impl Into<String>) -> Self {
+        let url_str = url.into();
+        let host = url_str
+            .strip_prefix("https://")
+            .or_else(|| url_str.strip_prefix("http://"))
+            .unwrap_or(&url_str)
+            .split('/')
+            .next()
+            .unwrap_or("网页")
+            .to_string();
+        Self {
+            id: Uuid::new_v4(),
+            title: host,
+            custom_title: None,
+            cwd: PathBuf::new(),
+            kind: TabKind::Browser { url: url_str },
+        }
+    }
+
+    pub fn is_browser(&self) -> bool {
+        matches!(self.kind, TabKind::Browser { .. })
     }
 
     pub fn display_title(&self) -> &str {
