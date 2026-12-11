@@ -1,10 +1,39 @@
 use gpui::{
-    Context, CursorStyle, FontWeight, InteractiveElement, IntoElement, MouseButton, SharedString,
-    div, prelude::*, px,
+    ClickEvent, Context, CursorStyle, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    SharedString, Window, div, prelude::*, px, relative,
 };
 
-use crate::model::{Pane, SplitDirection};
-use crate::ui::app_shell::AppShell;
+use crate::model::{DockZone, Pane, PaneId, SplitDirection, TerminalId};
+use crate::ui::app_shell::{AppShell, render_split_h_icon, render_split_v_icon};
+use crate::ui::theme::{Theme, rgba};
+
+#[derive(Clone, Debug)]
+struct DraggedTab {
+    source_pane_id: PaneId,
+    tab_id: TerminalId,
+    title: String,
+}
+
+struct DraggedTabPreview {
+    title: String,
+    theme: Theme,
+}
+
+impl gpui::Render for DraggedTabPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(6.0))
+            .bg(self.theme.session_row_active)
+            .border_1()
+            .border_color(self.theme.accent)
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(self.theme.text_primary)
+            .child(format!("▸ {}", self.title))
+    }
+}
 
 impl AppShell {
     pub(crate) fn render_pane(
@@ -15,8 +44,13 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let pane_id = pane.id;
+        let pane_tab_count = pane.tabs.len();
         let active_tab_id = pane.active_tab().map(|t| t.id);
         let active_terminal = active_tab_id.and_then(|id| self.terminals.get(&id).cloned());
+        let has_active_drag = cx.has_active_drag();
+        let accent = self.theme.accent;
+        let dock_fill = rgba(0x5b82f6, 0.24);
+        let preview_theme = self.theme.clone();
 
         let tabs: Vec<_> = pane
             .tabs
@@ -28,6 +62,8 @@ impl AppShell {
                 let status = self.terminal_status(tab_id);
                 let dot_color = self.status_color(status);
                 let title = tab.display_title().to_string();
+                let drag_title = title.clone();
+                let drag_theme = preview_theme.clone();
 
                 div()
                     .id(SharedString::from(format!("tab-{}", tab_id)))
@@ -51,12 +87,40 @@ impl AppShell {
                             s.bg(self.theme.tab_hover_bg)
                         }
                     })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |shell, _, window, cx| {
-                            shell.select_tab(pane_id, idx, window, cx);
-                        }),
+                    .on_drag(
+                        DraggedTab {
+                            source_pane_id: pane_id,
+                            tab_id,
+                            title: drag_title,
+                        },
+                        move |dragged, _, _, cx| {
+                            let theme = drag_theme.clone();
+                            cx.new(|_| DraggedTabPreview {
+                                title: dragged.title.clone(),
+                                theme,
+                            })
+                        },
                     )
+                    .drag_over::<DraggedTab>(move |style, dragged, _, _| {
+                        if dragged.tab_id != tab_id {
+                            style.border_l_2().border_color(accent)
+                        } else {
+                            style
+                        }
+                    })
+                    .on_drop(cx.listener(move |shell, dragged: &DraggedTab, window, cx| {
+                        shell.reorder_or_move_tab(
+                            dragged.source_pane_id,
+                            dragged.tab_id,
+                            pane_id,
+                            idx,
+                            window,
+                            cx,
+                        );
+                    }))
+                    .on_click(cx.listener(move |shell, _: &ClickEvent, window, cx| {
+                        shell.select_tab(pane_id, idx, window, cx);
+                    }))
                     .child(
                         div()
                             .w(px(6.0))
@@ -123,7 +187,7 @@ impl AppShell {
                 self.theme.border
             })
             .child(
-                // Pane Header / Tab Bar (Image 1 style)
+                // Pane Header / Tab Bar (supports dragging tabs in/out & reordering)
                 div()
                     .h(px(31.0))
                     .w_full()
@@ -174,31 +238,54 @@ impl AppShell {
                                         }),
                                     )
                                     .child("+"),
+                            )
+                            .child(
+                                // Trailing drop zone in tab bar to move tab to the end of this pane
+                                div()
+                                    .id(SharedString::from(format!("pane-tabbar-end-{}", pane_id)))
+                                    .flex_1()
+                                    .min_w(px(16.0))
+                                    .h(px(24.0))
+                                    .rounded(px(4.0))
+                                    .drag_over::<DraggedTab>(move |style, dragged, _, _| {
+                                        if dragged.source_pane_id != pane_id || pane_tab_count > 1 {
+                                            style.bg(dock_fill).border_1().border_color(accent)
+                                        } else {
+                                            style
+                                        }
+                                    })
+                                    .on_drop(cx.listener(
+                                        move |shell, dragged: &DraggedTab, window, cx| {
+                                            shell.reorder_or_move_tab(
+                                                dragged.source_pane_id,
+                                                dragged.tab_id,
+                                                pane_id,
+                                                pane_tab_count,
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    )),
                             ),
                     )
                     .child(
-                        // Right-side pane split controls
+                        // Right-side crisp pane split buttons
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(3.0))
+                            .gap(px(4.0))
                             .flex_shrink_0()
                             .child(
                                 div()
                                     .id(SharedString::from(format!("pane-splith-{}", pane_id)))
-                                    .w(px(22.0))
+                                    .w(px(24.0))
                                     .h(px(22.0))
                                     .rounded(px(4.0))
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .cursor(CursorStyle::PointingHand)
-                                    .text_size(px(12.0))
-                                    .text_color(self.theme.text_muted)
-                                    .hover(|s| {
-                                        s.bg(self.theme.tab_hover_bg)
-                                            .text_color(self.theme.text_primary)
-                                    })
+                                    .hover(|s| s.bg(self.theme.tab_hover_bg))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |shell, _, window, cx| {
@@ -211,24 +298,19 @@ impl AppShell {
                                             );
                                         }),
                                     )
-                                    .child("◫"),
+                                    .child(render_split_h_icon(self.theme.text_muted)),
                             )
                             .child(
                                 div()
                                     .id(SharedString::from(format!("pane-splitv-{}", pane_id)))
-                                    .w(px(22.0))
+                                    .w(px(24.0))
                                     .h(px(22.0))
                                     .rounded(px(4.0))
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .cursor(CursorStyle::PointingHand)
-                                    .text_size(px(12.0))
-                                    .text_color(self.theme.text_muted)
-                                    .hover(|s| {
-                                        s.bg(self.theme.tab_hover_bg)
-                                            .text_color(self.theme.text_primary)
-                                    })
+                                    .hover(|s| s.bg(self.theme.tab_hover_bg))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |shell, _, window, cx| {
@@ -241,18 +323,88 @@ impl AppShell {
                                             );
                                         }),
                                     )
-                                    .child("⬓"),
+                                    .child(render_split_v_icon(self.theme.text_muted)),
                             ),
                     ),
             )
             .child(
-                // Active Terminal View Body
+                // Active Terminal Body + dynamic 5-Zone Docking Overlay while dragging any Tab
                 div()
+                    .relative()
                     .flex_1()
                     .min_h(px(0.0))
                     .w_full()
                     .overflow_hidden()
-                    .when_some(active_terminal, |el, term| el.child(term)),
+                    .when_some(active_terminal, |el, term| el.child(term))
+                    .when(has_active_drag, |el| {
+                        el.child(self.render_dock_overlay(pane_id, pane_tab_count, cx))
+                    }),
+            )
+    }
+
+    fn render_dock_overlay(
+        &self,
+        pane_id: PaneId,
+        pane_tab_count: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let accent = self.theme.accent;
+        let fill_color = rgba(0x5b82f6, 0.25);
+
+        let make_zone = |zone: DockZone, id_suffix: &'static str| {
+            let can_dock = move |dragged: &DraggedTab| -> bool {
+                if dragged.source_pane_id == pane_id {
+                    zone != DockZone::Center && pane_tab_count > 1
+                } else {
+                    true
+                }
+            };
+            div()
+                .id(SharedString::from(format!("dock-{}-{}", id_suffix, pane_id)))
+                .rounded(px(6.0))
+                .drag_over::<DraggedTab>(move |style, dragged, _, _| {
+                    if can_dock(dragged) {
+                        style.bg(fill_color).border_2().border_color(accent)
+                    } else {
+                        style
+                    }
+                })
+                .on_drop(cx.listener(move |shell, dragged: &DraggedTab, window, cx| {
+                    shell.dock_tab(dragged.source_pane_id, dragged.tab_id, pane_id, zone, window, cx);
+                }))
+        };
+
+        // 5-zone cmux/iTerm/VSCode docking grid (Top / Bottom / Left / Center / Right)
+        div()
+            .absolute()
+            .inset_0()
+            .p(px(4.0))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                // Top 24%: Split Up
+                make_zone(DockZone::Top, "top")
+                    .w_full()
+                    .h(relative(0.24)),
+            )
+            .child(
+                // Middle 52%: Left 28% | Center 44% | Right 28%
+                div()
+                    .w_full()
+                    .flex_1()
+                    .flex()
+                    .flex_row()
+                    .gap(px(4.0))
+                    .child(make_zone(DockZone::Left, "left").w(relative(0.28)).h_full())
+                    .child(make_zone(DockZone::Center, "center").flex_1().h_full())
+                    .child(make_zone(DockZone::Right, "right").w(relative(0.28)).h_full()),
+            )
+            .child(
+                // Bottom 24%: Split Down
+                make_zone(DockZone::Bottom, "bottom")
+                    .w_full()
+                    .h(relative(0.24)),
             )
     }
 }

@@ -11,7 +11,7 @@ use gpui::{
 
 use crate::config::{AppConfig, persistence};
 use crate::model::{
-    NavDirection, Pane, PaneId, ProjectId, SessionId, SplitDirection, SplitId, SplitNode,
+    DockZone, NavDirection, Pane, PaneId, ProjectId, SessionId, SplitDirection, SplitId, SplitNode,
     TerminalId, TerminalStatus, TerminalTab, WorkspaceData,
 };
 use crate::services::{git, project_detect};
@@ -872,6 +872,59 @@ impl AppShell {
         cx.notify();
     }
 
+    pub(crate) fn dock_tab(
+        &mut self,
+        source_pane_id: PaneId,
+        tab_id: TerminalId,
+        target_pane_id: PaneId,
+        zone: DockZone,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let new_focus = self.data.active_session_mut().and_then(|session| {
+            let focus = session
+                .layout
+                .move_tab_to_dock(source_pane_id, tab_id, target_pane_id, zone)?;
+            session.focused_pane_id = focus;
+            session.touch();
+            Some(focus)
+        });
+        if new_focus.is_some() {
+            self.ensure_active_session_terminals(window, cx);
+            self.focus_active_terminal(window, cx);
+            self.mark_dirty();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn reorder_or_move_tab(
+        &mut self,
+        source_pane_id: PaneId,
+        tab_id: TerminalId,
+        target_pane_id: PaneId,
+        target_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let new_focus = self.data.active_session_mut().and_then(|session| {
+            let focus = session.layout.reorder_or_move_tab(
+                source_pane_id,
+                tab_id,
+                target_pane_id,
+                target_index,
+            )?;
+            session.focused_pane_id = focus;
+            session.touch();
+            Some(focus)
+        });
+        if new_focus.is_some() {
+            self.ensure_active_session_terminals(window, cx);
+            self.focus_active_terminal(window, cx);
+            self.mark_dirty();
+            cx.notify();
+        }
+    }
+
     pub(crate) fn close_tab(
         &mut self,
         pane_id: PaneId,
@@ -1211,16 +1264,13 @@ impl AppShell {
                     .child(
                         div()
                             .id("toggle-sidebar-btn")
-                            .px(px(7.0))
-                            .py(px(3.0))
+                            .px(px(6.0))
+                            .py(px(4.0))
                             .rounded(px(5.0))
                             .cursor(CursorStyle::PointingHand)
-                            .text_size(px(12.0))
-                            .text_color(if sidebar_hidden {
-                                self.theme.text_muted
-                            } else {
-                                self.theme.text_primary
-                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .bg(if sidebar_hidden {
                                 self.theme.titlebar_bg
                             } else {
@@ -1235,7 +1285,11 @@ impl AppShell {
                                     cx.notify();
                                 }),
                             )
-                            .child("◧"),
+                            .child(render_sidebar_icon(if sidebar_hidden {
+                                self.theme.text_muted
+                            } else {
+                                self.theme.text_primary
+                            })),
                     )
                     .child(
                         div()
@@ -1353,6 +1407,9 @@ impl AppShell {
                                 .bg(self.theme.project_row_bg)
                                 .hover(|s| s.bg(self.theme.project_row_hover))
                                 .cursor(CursorStyle::PointingHand)
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
                                 .text_size(px(11.5))
                                 .text_color(self.theme.text_secondary)
                                 .on_mouse_down(
@@ -1366,7 +1423,8 @@ impl AppShell {
                                         );
                                     }),
                                 )
-                                .child("◫ 左右分屏"),
+                                .child(render_split_h_icon(self.theme.text_secondary))
+                                .child("左右分屏"),
                         )
                         .child(
                             div()
@@ -1377,6 +1435,9 @@ impl AppShell {
                                 .bg(self.theme.project_row_bg)
                                 .hover(|s| s.bg(self.theme.project_row_hover))
                                 .cursor(CursorStyle::PointingHand)
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
                                 .text_size(px(11.5))
                                 .text_color(self.theme.text_secondary)
                                 .on_mouse_down(
@@ -1390,7 +1451,8 @@ impl AppShell {
                                         );
                                     }),
                                 )
-                                .child("⬓ 上下分屏"),
+                                .child(render_split_v_icon(self.theme.text_secondary))
+                                .child("上下分屏"),
                         )
                     })
                     .child(
@@ -1560,4 +1622,48 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     } else {
         collected
     }
+}
+
+pub(crate) fn render_sidebar_icon(color: gpui::Hsla) -> impl IntoElement {
+    div()
+        .w(px(13.0))
+        .h(px(11.0))
+        .rounded(px(2.0))
+        .border_1()
+        .border_color(color)
+        .flex()
+        .flex_row()
+        .child(
+            div()
+                .w(px(4.0))
+                .h_full()
+                .border_r_1()
+                .border_color(color),
+        )
+}
+
+pub(crate) fn render_split_h_icon(color: gpui::Hsla) -> impl IntoElement {
+    div()
+        .w(px(13.0))
+        .h(px(11.0))
+        .rounded(px(2.0))
+        .border_1()
+        .border_color(color)
+        .flex()
+        .flex_row()
+        .child(div().flex_1().h_full().border_r_1().border_color(color))
+        .child(div().flex_1().h_full())
+}
+
+pub(crate) fn render_split_v_icon(color: gpui::Hsla) -> impl IntoElement {
+    div()
+        .w(px(13.0))
+        .h(px(11.0))
+        .rounded(px(2.0))
+        .border_1()
+        .border_color(color)
+        .flex()
+        .flex_col()
+        .child(div().flex_1().w_full().border_b_1().border_color(color))
+        .child(div().flex_1().w_full())
 }

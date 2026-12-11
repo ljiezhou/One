@@ -22,6 +22,15 @@ pub enum NavDirection {
     Down,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DockZone {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    Center,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TerminalTab {
     pub id: TerminalId,
@@ -205,27 +214,150 @@ impl SplitNode {
         direction: SplitDirection,
         new_pane: Pane,
     ) -> bool {
+        self.split_pane_with_side(target_pane_id, direction, false, new_pane)
+    }
+
+    /// Split `target_pane_id` along `direction`. When `place_first` is true, `new_pane`
+    /// is placed on the left/top; otherwise on the right/bottom.
+    pub fn split_pane_with_side(
+        &mut self,
+        target_pane_id: PaneId,
+        direction: SplitDirection,
+        place_first: bool,
+        new_pane: Pane,
+    ) -> bool {
         match self {
             SplitNode::Leaf(pane) if pane.id == target_pane_id => {
                 let existing = pane.clone();
+                let (first, second) = if place_first {
+                    (SplitNode::Leaf(new_pane), SplitNode::Leaf(existing))
+                } else {
+                    (SplitNode::Leaf(existing), SplitNode::Leaf(new_pane))
+                };
                 *self = SplitNode::Split {
                     id: Uuid::new_v4(),
                     direction,
                     ratio: 0.5,
-                    first: Box::new(SplitNode::Leaf(existing)),
-                    second: Box::new(SplitNode::Leaf(new_pane)),
+                    first: Box::new(first),
+                    second: Box::new(second),
                 };
                 true
             }
             SplitNode::Leaf(_) => false,
             SplitNode::Split { first, second, .. } => {
-                if first.split_pane(target_pane_id, direction, new_pane.clone()) {
+                if first.split_pane_with_side(
+                    target_pane_id,
+                    direction,
+                    place_first,
+                    new_pane.clone(),
+                ) {
                     true
                 } else {
-                    second.split_pane(target_pane_id, direction, new_pane)
+                    second.split_pane_with_side(target_pane_id, direction, place_first, new_pane)
                 }
             }
         }
+    }
+
+    /// Drag a terminal tab to a pane's dock zone (Left/Right/Top/Bottom to split, Center to merge as tab).
+    /// Automatically collapses the source pane if it becomes empty.
+    /// Returns the pane ID that should receive focus.
+    pub fn move_tab_to_dock(
+        &mut self,
+        source_pane_id: PaneId,
+        tab_id: TerminalId,
+        target_pane_id: PaneId,
+        zone: DockZone,
+    ) -> Option<PaneId> {
+        if source_pane_id == target_pane_id {
+            if zone == DockZone::Center {
+                return None;
+            }
+            let src_len = self.pane(source_pane_id)?.tabs.len();
+            if src_len <= 1 {
+                return None;
+            }
+        }
+
+        let tab = self.pane_mut(source_pane_id)?.remove_tab(tab_id)?;
+        let source_now_empty = self
+            .pane(source_pane_id)
+            .is_some_and(|p| p.tabs.is_empty());
+
+        let focus_pane_id = match zone {
+            DockZone::Center => {
+                let target = self.pane_mut(target_pane_id)?;
+                target.add_tab(tab);
+                target_pane_id
+            }
+            DockZone::Left | DockZone::Right | DockZone::Top | DockZone::Bottom => {
+                let (dir, place_first) = match zone {
+                    DockZone::Left => (SplitDirection::Horizontal, true),
+                    DockZone::Right => (SplitDirection::Horizontal, false),
+                    DockZone::Top => (SplitDirection::Vertical, true),
+                    DockZone::Bottom => (SplitDirection::Vertical, false),
+                    DockZone::Center => unreachable!(),
+                };
+                let new_pane = Pane::new(tab);
+                let new_id = new_pane.id;
+                if !self.split_pane_with_side(target_pane_id, dir, place_first, new_pane) {
+                    return None;
+                }
+                new_id
+            }
+        };
+
+        if source_now_empty && source_pane_id != focus_pane_id {
+            let _ = self.remove_pane(source_pane_id);
+        }
+
+        Some(focus_pane_id)
+    }
+
+    /// Reorder a tab within the same pane or move it into a specific slot of another pane's tab bar.
+    pub fn reorder_or_move_tab(
+        &mut self,
+        source_pane_id: PaneId,
+        tab_id: TerminalId,
+        target_pane_id: PaneId,
+        target_index: usize,
+    ) -> Option<PaneId> {
+        if source_pane_id == target_pane_id {
+            let pane = self.pane_mut(source_pane_id)?;
+            let from_idx = pane.tabs.iter().position(|t| t.id == tab_id)?;
+            let bounded = target_index.min(pane.tabs.len());
+            if from_idx == bounded || from_idx + 1 == bounded {
+                return None;
+            }
+            let tab = pane.tabs.remove(from_idx);
+            let insert_idx = if from_idx < bounded {
+                bounded - 1
+            } else {
+                bounded
+            };
+            pane.tabs.insert(insert_idx, tab);
+            pane.active_tab = insert_idx;
+            return Some(source_pane_id);
+        }
+
+        let tab = self.pane_mut(source_pane_id)?.remove_tab(tab_id)?;
+        let source_now_empty = self
+            .pane(source_pane_id)
+            .is_some_and(|p| p.tabs.is_empty());
+
+        if let Some(target) = self.pane_mut(target_pane_id) {
+            let idx = target_index.min(target.tabs.len());
+            target.tabs.insert(idx, tab);
+            target.active_tab = idx;
+        } else {
+            return None;
+        }
+
+        if source_now_empty {
+            let _ = self.remove_pane(source_pane_id);
+        }
+
+        Some(target_pane_id)
     }
 
     /// Remove a pane from the split tree. Returns `Ok(Some(replacement_focus_pane))` if removed,
@@ -439,5 +571,40 @@ mod tests {
         let focus_after_remove2 = tree.remove_pane(p1_id).unwrap();
         assert_eq!(focus_after_remove2, Some(p2_id));
         assert_eq!(tree.pane_count(), 1);
+    }
+
+    #[test]
+    fn dock_tab_splits_same_pane_and_merges_back_collapsing_empty() {
+        let t1 = TerminalTab::new(PathBuf::from("/tmp"), "t1");
+        let t2 = TerminalTab::new(PathBuf::from("/tmp"), "t2");
+        let t2_id = t2.id;
+        let mut p1 = Pane::new(t1);
+        p1.add_tab(t2);
+        let p1_id = p1.id;
+        let mut tree = SplitNode::leaf(p1);
+
+        // Drag t2 to Right edge of its own pane -> splits into 2 side-by-side panes!
+        let p2_id = tree
+            .move_tab_to_dock(p1_id, t2_id, p1_id, DockZone::Right)
+            .unwrap();
+        assert_eq!(tree.pane_count(), 2);
+        assert_eq!(tree.pane(p1_id).unwrap().tabs.len(), 1);
+        assert_eq!(tree.pane(p2_id).unwrap().tabs.len(), 1);
+        assert_eq!(tree.find_adjacent_pane(p1_id, NavDirection::Right), Some(p2_id));
+
+        // Drag t2 from p2 to Top edge of p1 -> places p2 ABOVE p1 and collapses old p2!
+        let p3_id = tree
+            .move_tab_to_dock(p2_id, t2_id, p1_id, DockZone::Top)
+            .unwrap();
+        assert_eq!(tree.pane_count(), 2);
+        assert_eq!(tree.find_adjacent_pane(p1_id, NavDirection::Up), Some(p3_id));
+
+        // Drag t2 into Center of p1 -> merges back as tab, collapses p3!
+        let merged_id = tree
+            .move_tab_to_dock(p3_id, t2_id, p1_id, DockZone::Center)
+            .unwrap();
+        assert_eq!(merged_id, p1_id);
+        assert_eq!(tree.pane_count(), 1);
+        assert_eq!(tree.pane(p1_id).unwrap().tabs.len(), 2);
     }
 }
