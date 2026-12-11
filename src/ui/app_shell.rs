@@ -19,7 +19,7 @@ use crate::services::{git, project_detect};
 use crate::terminal::{TerminalView, TerminalViewEvent};
 use crate::ui::browser_view::{self, BrowserView};
 use crate::ui::rename_input::{RenameInput, RenameInputEvent, RenameTarget};
-use crate::ui::theme::Theme;
+use crate::ui::theme::{Theme, rgba};
 
 #[derive(Clone, Debug)]
 pub(crate) enum DragState {
@@ -1383,6 +1383,12 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
+        if ks.key == "escape" && self.pending_link.is_some() {
+            self.pending_link = None;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         if !ks.modifiers.platform {
             return;
         }
@@ -1841,7 +1847,7 @@ impl AppShell {
                     ),
             )
     }
-    fn render_link_action_bar(&self, url: String, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_link_modal(&self, url: String, cx: &mut Context<Self>) -> impl IntoElement {
         let u_in_app = url.clone();
         let u_ext = url.clone();
         let u_always_in = url.clone();
@@ -1849,173 +1855,264 @@ impl AppShell {
         let u_copy = url.clone();
 
         div()
-            .id("link-action-bar")
-            .h(px(34.0))
-            .w_full()
-            .px(px(12.0))
-            .bg(self.theme.session_row_active)
-            .border_b_1()
-            .border_color(self.theme.accent)
+            .id("link-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x000000, 0.56))
             .flex()
             .items_center()
-            .justify_between()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(11.5))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(self.theme.accent)
-                            .child("打开链接:"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(px(11.5))
-                            .text_color(self.theme.text_primary)
-                            .child(url),
-                    ),
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|shell, _, _, cx| {
+                    shell.pending_link = None;
+                    cx.notify();
+                }),
             )
             .child(
                 div()
+                    .id("link-modal-card")
+                    .w(px(460.0))
+                    .max_w(px(520.0))
+                    .p(px(18.0))
+                    .rounded(px(12.0))
+                    .bg(self.theme.sidebar_bg)
+                    .border_1()
+                    .border_color(self.theme.border_focused)
                     .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .flex_shrink_0()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     .child(
+                        // Modal Header
                         div()
-                            .id("link-open-in-app")
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(5.0))
-                            .bg(self.theme.accent)
-                            .hover(|s| s.opacity(0.9))
-                            .cursor(CursorStyle::PointingHand)
-                            .text_size(px(11.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(self.theme.app_bg)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |shell, _, window, cx| {
-                                    shell.open_url_in_app_browser(u_in_app.clone(), window, cx);
-                                }),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(self.theme.text_primary)
+                                    .child("选择链接打开方式"),
                             )
-                            .child("在 One 内置打开"),
+                            .child(
+                                div()
+                                    .id("link-dismiss")
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .rounded(px(5.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor(CursorStyle::PointingHand)
+                                    .text_size(px(14.0))
+                                    .text_color(self.theme.text_muted)
+                                    .hover(|s| {
+                                        s.bg(self.theme.project_row_hover)
+                                            .text_color(self.theme.text_primary)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|shell, _, _, cx| {
+                                            cx.stop_propagation();
+                                            shell.pending_link = None;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("×"),
+                            ),
                     )
                     .child(
+                        // URL Preview + Copy button
                         div()
-                            .id("link-open-external")
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(5.0))
-                            .bg(self.theme.project_row_bg)
-                            .hover(|s| s.bg(self.theme.project_row_hover))
-                            .cursor(CursorStyle::PointingHand)
-                            .text_size(px(11.0))
-                            .text_color(self.theme.text_primary)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |shell, _, _, cx| {
-                                    shell.pending_link = None;
-                                    browser_view::open_in_system_default(&u_ext);
-                                    cx.notify();
-                                }),
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .rounded(px(7.0))
+                            .bg(self.theme.app_bg)
+                            .border_1()
+                            .border_color(self.theme.border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(11.5))
+                                    .text_color(self.theme.text_secondary)
+                                    .child(url),
                             )
-                            .child("默认浏览器打开"),
+                            .child(
+                                div()
+                                    .id("link-copy-url")
+                                    .px(px(7.0))
+                                    .py(px(3.0))
+                                    .rounded(px(4.0))
+                                    .flex_shrink_0()
+                                    .bg(self.theme.project_row_bg)
+                                    .hover(|s| s.bg(self.theme.project_row_hover))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .text_size(px(11.0))
+                                    .text_color(self.theme.text_secondary)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |shell, _, _, cx| {
+                                            cx.stop_propagation();
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                u_copy.clone(),
+                                            ));
+                                            shell.pending_link = None;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("复制"),
+                            ),
                     )
                     .child(
+                        // Two primary action buttons
                         div()
-                            .id("link-always-in-app")
-                            .px(px(7.0))
-                            .py(px(3.0))
-                            .rounded(px(5.0))
-                            .bg(self.theme.sidebar_bg)
-                            .hover(|s| s.bg(self.theme.project_row_hover))
-                            .cursor(CursorStyle::PointingHand)
-                            .text_size(px(10.5))
-                            .text_color(self.theme.text_secondary)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |shell, _, window, cx| {
-                                    shell.data.link_open_mode = LinkOpenMode::InApp;
-                                    shell.open_url_in_app_browser(u_always_in.clone(), window, cx);
-                                }),
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .id("link-open-in-app")
+                                    .flex_1()
+                                    .py(px(9.0))
+                                    .rounded(px(7.0))
+                                    .bg(self.theme.accent)
+                                    .hover(|s| s.opacity(0.9))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(12.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(self.theme.app_bg)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |shell, _, window, cx| {
+                                            cx.stop_propagation();
+                                            shell.open_url_in_app_browser(
+                                                u_in_app.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child("在 One 内置浏览器打开"),
                             )
-                            .child("始终内置"),
+                            .child(
+                                div()
+                                    .id("link-open-external")
+                                    .flex_1()
+                                    .py(px(9.0))
+                                    .rounded(px(7.0))
+                                    .bg(self.theme.project_row_bg)
+                                    .border_1()
+                                    .border_color(self.theme.border)
+                                    .hover(|s| s.bg(self.theme.project_row_hover))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(12.5))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(self.theme.text_primary)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |shell, _, _, cx| {
+                                            cx.stop_propagation();
+                                            shell.pending_link = None;
+                                            browser_view::open_in_system_default(&u_ext);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("在默认浏览器打开"),
+                            ),
                     )
                     .child(
+                        // Optional "remember choice" footer row
                         div()
-                            .id("link-always-external")
-                            .px(px(7.0))
-                            .py(px(3.0))
-                            .rounded(px(5.0))
-                            .bg(self.theme.sidebar_bg)
-                            .hover(|s| s.bg(self.theme.project_row_hover))
-                            .cursor(CursorStyle::PointingHand)
-                            .text_size(px(10.5))
-                            .text_color(self.theme.text_secondary)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |shell, _, _, cx| {
-                                    shell.data.link_open_mode = LinkOpenMode::External;
-                                    shell.pending_link = None;
-                                    shell.mark_dirty();
-                                    browser_view::open_in_system_default(&u_always_ext);
-                                    cx.notify();
-                                }),
+                            .pt(px(4.0))
+                            .border_t_1()
+                            .border_color(self.theme.border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(self.theme.text_muted)
+                                    .child("记住默认方式（可随时在左下角切换）："),
                             )
-                            .child("始终外部"),
-                    )
-                    .child(
-                        div()
-                            .id("link-copy-url")
-                            .px(px(7.0))
-                            .py(px(3.0))
-                            .rounded(px(5.0))
-                            .bg(self.theme.sidebar_bg)
-                            .hover(|s| s.bg(self.theme.project_row_hover))
-                            .cursor(CursorStyle::PointingHand)
-                            .text_size(px(10.5))
-                            .text_color(self.theme.text_muted)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |shell, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(u_copy.clone()));
-                                    shell.pending_link = None;
-                                    cx.notify();
-                                }),
-                            )
-                            .child("复制"),
-                    )
-                    .child(
-                        div()
-                            .id("link-dismiss")
-                            .px(px(5.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .cursor(CursorStyle::PointingHand)
-                            .text_size(px(12.0))
-                            .text_color(self.theme.text_muted)
-                            .hover(|s| s.text_color(self.theme.text_primary))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|shell, _, _, cx| {
-                                    shell.pending_link = None;
-                                    cx.notify();
-                                }),
-                            )
-                            .child("×"),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id("link-always-in-app")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(5.0))
+                                            .bg(self.theme.project_row_bg)
+                                            .hover(|s| s.bg(self.theme.project_row_hover))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .text_size(px(11.0))
+                                            .text_color(self.theme.accent)
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |shell, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    shell.data.link_open_mode = LinkOpenMode::InApp;
+                                                    shell.open_url_in_app_browser(
+                                                        u_always_in.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child("始终内置"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("link-always-external")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(5.0))
+                                            .bg(self.theme.project_row_bg)
+                                            .hover(|s| s.bg(self.theme.project_row_hover))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .text_size(px(11.0))
+                                            .text_color(self.theme.text_secondary)
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |shell, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    shell.data.link_open_mode =
+                                                        LinkOpenMode::External;
+                                                    shell.pending_link = None;
+                                                    shell.mark_dirty();
+                                                    browser_view::open_in_system_default(
+                                                        &u_always_ext,
+                                                    );
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child("始终外部"),
+                                    ),
+                            ),
                     ),
             )
     }
@@ -2026,13 +2123,12 @@ impl Render for AppShell {
         let viewport = window.viewport_size();
         self.last_window_size = (f32::from(viewport.width), f32::from(viewport.height));
 
-        // Hide any native WKWebViews that are not in the active visible tabs or while dragging tabs/projects
+        // Hide/suppress any native WKWebViews that are not visible, while dragging, or while modal dialog is open
         let visible_ids = self.visible_terminal_ids();
-        let hide_all_webviews = cx.has_active_drag();
+        let hide_all_webviews = cx.has_active_drag() || self.pending_link.is_some();
         for (bid, bview) in &self.browsers {
-            if hide_all_webviews || !visible_ids.contains(bid) {
-                bview.update(cx, |b, _| b.set_hidden());
-            }
+            let suppressed = hide_all_webviews || !visible_ids.contains(bid);
+            bview.update(cx, |b, _| b.set_suppressed(suppressed));
         }
 
         let sidebar_hidden = self.data.sidebar_hidden;
@@ -2041,6 +2137,7 @@ impl Render for AppShell {
 
         div()
             .id("app-root")
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -2051,9 +2148,6 @@ impl Render for AppShell {
             .on_mouse_move(cx.listener(Self::handle_global_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_global_mouse_up))
             .child(self.render_titlebar(cx))
-            .when_some(pending_link, |el, url| {
-                el.child(self.render_link_action_bar(url, cx))
-            })
             .child(
                 div()
                     .flex_1()
@@ -2100,6 +2194,9 @@ impl Render for AppShell {
                             .child(self.render_workspace(cx)),
                     ),
             )
+            .when_some(pending_link, |el, url| {
+                el.child(self.render_link_modal(url, cx))
+            })
     }
 }
 

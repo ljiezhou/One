@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, Entity, GlobalElementId,
@@ -7,7 +8,7 @@ use gpui::{
 };
 use parking_lot::Mutex;
 use wry::dpi::{LogicalPosition, LogicalSize};
-use wry::{Rect, WebView, WebViewBuilder};
+use wry::{NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder};
 
 use crate::model::TerminalId;
 use crate::ui::theme::Theme;
@@ -17,9 +18,11 @@ pub struct BrowserView {
     theme: Theme,
     current_url: Arc<Mutex<String>>,
     current_title: Arc<Mutex<Option<String>>>,
+    is_loading: Arc<AtomicBool>,
     webview: Option<WebView>,
     last_bounds: Option<(i32, i32, i32, i32)>,
     visible: bool,
+    suppressed: bool,
     load_failed: Option<String>,
 }
 
@@ -30,9 +33,11 @@ impl BrowserView {
             theme,
             current_url: Arc::new(Mutex::new(initial_url)),
             current_title: Arc::new(Mutex::new(None)),
+            is_loading: Arc::new(AtomicBool::new(true)),
             webview: None,
             last_bounds: None,
             visible: false,
+            suppressed: false,
             load_failed: None,
         }
     }
@@ -63,6 +68,13 @@ impl BrowserView {
         }
     }
 
+    pub fn set_suppressed(&mut self, suppressed: bool) {
+        self.suppressed = suppressed;
+        if suppressed {
+            self.set_hidden();
+        }
+    }
+
     pub fn set_hidden(&mut self) {
         if self.visible {
             if let Some(wv) = &self.webview {
@@ -80,6 +92,7 @@ impl BrowserView {
     }
 
     fn sync_webview(&mut self, bounds: Bounds<Pixels>, should_show: bool, window: &Window) {
+        let should_show = should_show && !self.suppressed;
         let x = f32::from(bounds.origin.x).round() as i32;
         let y = f32::from(bounds.origin.y).round() as i32;
         let w = (f32::from(bounds.size.width).round() as i32).max(1);
@@ -95,14 +108,24 @@ impl BrowserView {
             let url = self.current_url.lock().clone();
             let url_slot = self.current_url.clone();
             let title_slot = self.current_title.clone();
+            let loading_slot = self.is_loading.clone();
 
             let builder = WebViewBuilder::new()
                 .with_url(&url)
                 .with_bounds(wry_rect)
                 .with_visible(true)
+                .with_devtools(true)
                 .with_navigation_handler(move |nav_url| {
                     *url_slot.lock() = nav_url;
                     true
+                })
+                .with_on_page_load_handler(move |event, _url| match event {
+                    PageLoadEvent::Started => loading_slot.store(true, Ordering::Relaxed),
+                    PageLoadEvent::Finished => loading_slot.store(false, Ordering::Relaxed),
+                })
+                .with_new_window_req_handler(|req_url, _features| {
+                    open_in_system_default(&req_url);
+                    NewWindowResponse::Deny
                 })
                 .with_document_title_changed_handler(move |title| {
                     let trimmed = title.trim().to_string();
@@ -159,6 +182,7 @@ impl Render for BrowserView {
         let url_for_external = url_display.clone();
         let url_for_copy = url_display.clone();
         let load_failed = self.load_failed.clone();
+        let loading = self.is_loading.load(Ordering::Relaxed);
 
         div()
             .id(SharedString::from(format!("browser-{}", self.id)))
@@ -248,7 +272,7 @@ impl Render for BrowserView {
                                     view.reload();
                                 }),
                             )
-                            .child("↻"),
+                            .child(if loading { "…" } else { "↻" }),
                     )
                     .child(
                         div()
