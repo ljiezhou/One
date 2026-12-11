@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use gpui::{
     Context, CursorStyle, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     SharedString, div, prelude::*, px,
@@ -5,15 +7,30 @@ use gpui::{
 
 use crate::model::WorkspaceData;
 use crate::ui::app_shell::AppShell;
+use crate::ui::rename_input::RenameTarget;
+
+fn short_display_path(path: &Path) -> String {
+    if let Some(home) = dirs::home_dir() {
+        if let Ok(stripped) = path.strip_prefix(&home) {
+            let s = stripped.to_string_lossy();
+            return if s.is_empty() {
+                "~".to_string()
+            } else {
+                format!("~/{}", s)
+            };
+        }
+    }
+    path.to_string_lossy().to_string()
+}
 
 impl AppShell {
     pub(crate) fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let active_session_id = self.data.active_session_id;
         let can_delete_project = self.data.projects.len() > 1;
-        let renaming_session_id = self
+        let renaming_target = self
             .rename_input
             .as_ref()
-            .map(|input| input.read(cx).session_id);
+            .map(|input| input.read(cx).target);
 
         let project_views: Vec<_> = self
             .data
@@ -23,8 +40,10 @@ impl AppShell {
                 let project_id = project.id;
                 let collapsed = project.collapsed;
                 let project_name = project.name.clone();
+                let short_path = short_display_path(&project.root_path);
                 let branch = self.git_branches.get(&project_id).cloned().flatten();
                 let session_count = project.sessions.len();
+                let is_renaming_project = renaming_target == Some(RenameTarget::Project(project_id));
 
                 let session_items: Vec<_> = if collapsed {
                     Vec::new()
@@ -35,7 +54,7 @@ impl AppShell {
                         .map(|session| {
                             let sid = session.id;
                             let is_active = active_session_id == Some(sid);
-                            let is_renaming = renaming_session_id == Some(sid);
+                            let is_renaming = renaming_target == Some(RenameTarget::Session(sid));
                             let (status, fg_proc) = self.session_status(sid);
                             let status_color = self.status_color(status);
                             let rel_time = WorkspaceData::format_relative_time(session.last_active_at);
@@ -84,14 +103,17 @@ impl AppShell {
                                     MouseButton::Left,
                                     cx.listener(move |shell, ev: &MouseDownEvent, window, cx| {
                                         if ev.click_count == 2 {
-                                            shell.start_rename_session(sid, window, cx);
+                                            shell.start_rename(
+                                                RenameTarget::Session(sid),
+                                                window,
+                                                cx,
+                                            );
                                         } else {
                                             shell.select_session(sid, window, cx);
                                         }
                                     }),
                                 )
                                 .child(
-                                    // Top row: status dot + title (or inline rename input) + time + actions
                                     div()
                                         .flex()
                                         .items_center()
@@ -171,8 +193,10 @@ impl AppShell {
                                                             MouseButton::Left,
                                                             cx.listener(move |shell, _, window, cx| {
                                                                 cx.stop_propagation();
-                                                                shell.start_rename_session(
-                                                                    sid, window, cx,
+                                                                shell.start_rename(
+                                                                    RenameTarget::Session(sid),
+                                                                    window,
+                                                                    cx,
                                                                 );
                                                             }),
                                                         )
@@ -206,7 +230,6 @@ impl AppShell {
                                         ),
                                 )
                                 .child(
-                                    // Bottom metadata row: status label + active process + pane/terminal badge
                                     div()
                                         .mt(px(4.0))
                                         .pl(px(14.0))
@@ -262,129 +285,198 @@ impl AppShell {
                             .hover(|s| s.bg(self.theme.project_row_hover))
                             .cursor(CursorStyle::PointingHand)
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
+                            .flex_col()
+                            .gap(px(3.0))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |shell, _, _, cx| {
-                                    shell.toggle_project_collapse(project_id, cx);
+                                cx.listener(move |shell, ev: &MouseDownEvent, window, cx| {
+                                    if ev.click_count == 2 {
+                                        shell.start_rename(
+                                            RenameTarget::Project(project_id),
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        shell.toggle_project_collapse(project_id, cx);
+                                    }
                                 }),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
+                                    .justify_between()
                                     .gap(px(6.0))
-                                    .flex_1()
-                                    .min_w(px(0.0))
                                     .child(
                                         div()
-                                            .w(px(12.0))
-                                            .text_size(px(11.0))
-                                            .text_color(self.theme.text_muted)
-                                            .child(if collapsed { "▸" } else { "▾" }),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .child(
+                                                div()
+                                                    .w(px(12.0))
+                                                    .text_size(px(11.0))
+                                                    .text_color(self.theme.text_muted)
+                                                    .child(if collapsed { "▸" } else { "▾" }),
+                                            )
+                                            .child(if is_renaming_project {
+                                                div()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .when_some(
+                                                        self.rename_input.clone(),
+                                                        |el, inp| el.child(inp),
+                                                    )
+                                            } else {
+                                                div()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_ellipsis()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(self.theme.text_primary)
+                                                    .child(project_name)
+                                            })
+                                            .when(!is_renaming_project, |el| {
+                                                el.when_some(branch, |el, br| {
+                                                    el.child(
+                                                        div()
+                                                            .px(px(5.0))
+                                                            .py(px(1.0))
+                                                            .rounded(px(4.0))
+                                                            .bg(self.theme.git_branch_bg)
+                                                            .text_color(self.theme.git_branch_fg)
+                                                            .text_size(px(10.0))
+                                                            .flex_shrink_0()
+                                                            .child(br),
+                                                    )
+                                                })
+                                            }),
                                     )
                                     .child(
                                         div()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(self.theme.text_primary)
-                                            .child(project_name),
-                                    )
-                                    .when_some(branch, |el, br| {
-                                        el.child(
-                                            div()
-                                                .px(px(5.0))
-                                                .py(px(1.0))
-                                                .rounded(px(4.0))
-                                                .bg(self.theme.git_branch_bg)
-                                                .text_color(self.theme.git_branch_fg)
-                                                .text_size(px(10.0))
-                                                .flex_shrink_0()
-                                                .child(br),
-                                        )
-                                    }),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(2.0))
+                                            .flex_shrink_0()
+                                            .when(collapsed, |el| {
+                                                el.child(
+                                                    div()
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(99.0))
+                                                        .bg(self.theme.sidebar_bg)
+                                                        .text_size(px(10.0))
+                                                        .text_color(self.theme.text_muted)
+                                                        .child(format!("{}", session_count)),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "rename-proj-{}",
+                                                        project_id
+                                                    )))
+                                                    .w(px(20.0))
+                                                    .h(px(20.0))
+                                                    .rounded(px(5.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(10.5))
+                                                    .text_color(self.theme.text_muted)
+                                                    .hover(|s| {
+                                                        s.bg(self.theme.sidebar_bg)
+                                                            .text_color(self.theme.text_primary)
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |shell, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            shell.start_rename(
+                                                                RenameTarget::Project(project_id),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child("✎"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "add-sess-{}",
+                                                        project_id
+                                                    )))
+                                                    .w(px(20.0))
+                                                    .h(px(20.0))
+                                                    .rounded(px(5.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(13.0))
+                                                    .text_color(self.theme.text_secondary)
+                                                    .hover(|s| {
+                                                        s.bg(self.theme.accent_soft)
+                                                            .text_color(self.theme.accent)
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |shell, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            shell.create_session(
+                                                                project_id, window, cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child("+"),
+                                            )
+                                            .when(can_delete_project, |el| {
+                                                el.child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "del-proj-{}",
+                                                            project_id
+                                                        )))
+                                                        .w(px(20.0))
+                                                        .h(px(20.0))
+                                                        .rounded(px(5.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_size(px(12.0))
+                                                        .text_color(self.theme.text_muted)
+                                                        .hover(|s| {
+                                                            s.bg(self.theme.sidebar_bg)
+                                                                .text_color(self.theme.danger)
+                                                        })
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(
+                                                                move |shell, _, window, cx| {
+                                                                    cx.stop_propagation();
+                                                                    shell.remove_project(
+                                                                        project_id, window, cx,
+                                                                    );
+                                                                },
+                                                            ),
+                                                        )
+                                                        .child("×"),
+                                                )
+                                            }),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .flex_shrink_0()
-                                    .when(collapsed, |el| {
-                                        el.child(
-                                            div()
-                                                .px(px(5.0))
-                                                .py(px(1.0))
-                                                .rounded(px(99.0))
-                                                .bg(self.theme.sidebar_bg)
-                                                .text_size(px(10.0))
-                                                .text_color(self.theme.text_muted)
-                                                .child(format!("{}", session_count)),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "add-sess-{}",
-                                                project_id
-                                            )))
-                                            .w(px(20.0))
-                                            .h(px(20.0))
-                                            .rounded(px(5.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_size(px(13.0))
-                                            .text_color(self.theme.text_secondary)
-                                            .hover(|s| {
-                                                s.bg(self.theme.accent_soft)
-                                                    .text_color(self.theme.accent)
-                                            })
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |shell, _, window, cx| {
-                                                    cx.stop_propagation();
-                                                    shell.create_session(project_id, window, cx);
-                                                }),
-                                            )
-                                            .child("+"),
-                                    )
-                                    .when(can_delete_project, |el| {
-                                        el.child(
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "del-proj-{}",
-                                                    project_id
-                                                )))
-                                                .w(px(20.0))
-                                                .h(px(20.0))
-                                                .rounded(px(5.0))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_size(px(12.0))
-                                                .text_color(self.theme.text_muted)
-                                                .hover(|s| {
-                                                    s.bg(self.theme.sidebar_bg)
-                                                        .text_color(self.theme.danger)
-                                                })
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |shell, _, window, cx| {
-                                                        cx.stop_propagation();
-                                                        shell.remove_project(
-                                                            project_id, window, cx,
-                                                        );
-                                                    }),
-                                                )
-                                                .child("×"),
-                                        )
-                                    }),
+                                    .pl(px(18.0))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(10.5))
+                                    .text_color(self.theme.text_muted)
+                                    .child(short_path),
                             ),
                     )
                     .when(!collapsed, |el| {
@@ -410,7 +502,6 @@ impl AppShell {
             .flex()
             .flex_col()
             .child(
-                // Sidebar Top Header
                 div()
                     .px(px(12.0))
                     .py(px(10.0))
@@ -448,7 +539,6 @@ impl AppShell {
                     ),
             )
             .child(
-                // Scrollable Project -> Session Tree
                 div()
                     .id("sidebar-scroll")
                     .flex_1()
@@ -459,7 +549,6 @@ impl AppShell {
                     .children(project_views),
             )
             .child(
-                // Compact Footer Hint
                 div()
                     .px(px(12.0))
                     .py(px(7.0))

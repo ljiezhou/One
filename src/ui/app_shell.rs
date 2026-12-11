@@ -16,7 +16,7 @@ use crate::model::{
 };
 use crate::services::git;
 use crate::terminal::{TerminalView, TerminalViewEvent};
-use crate::ui::rename_input::{RenameInput, RenameInputEvent};
+use crate::ui::rename_input::{RenameInput, RenameInputEvent, RenameTarget};
 use crate::ui::theme::Theme;
 
 #[derive(Clone, Debug)]
@@ -473,26 +473,45 @@ impl AppShell {
         cx.notify();
     }
 
-    pub(crate) fn start_rename_session(
+    pub(crate) fn start_rename(
         &mut self,
-        session_id: SessionId,
+        target: RenameTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let initial = self
-            .data
-            .find_session(session_id)
-            .map(|(_, s)| s.title.clone())
-            .unwrap_or_default();
+        let initial = match target {
+            RenameTarget::Project(pid) => self
+                .data
+                .projects
+                .iter()
+                .find(|p| p.id == pid)
+                .map(|p| p.name.clone())
+                .unwrap_or_default(),
+            RenameTarget::Session(sid) => self
+                .data
+                .find_session(sid)
+                .map(|(_, s)| s.title.clone())
+                .unwrap_or_default(),
+        };
         let theme = self.theme.clone();
-        let input = cx.new(|cx| RenameInput::new(session_id, initial, theme, cx));
+        let input = cx.new(|cx| RenameInput::new(target, initial, theme, cx));
         let fh = input.read(cx).focus_handle(cx);
         let sub = cx.subscribe_in(&input, window, |shell, _, event: &RenameInputEvent, window, cx| {
             match event {
-                RenameInputEvent::Commit(sid, new_title) => {
-                    if let Some(s) = shell.data.find_session_mut(*sid) {
-                        s.title = new_title.clone();
-                        shell.mark_dirty();
+                RenameInputEvent::Commit(target, new_name) => {
+                    match target {
+                        RenameTarget::Project(pid) => {
+                            if let Some(p) = shell.data.projects.iter_mut().find(|p| p.id == *pid) {
+                                p.name = new_name.clone();
+                                shell.mark_dirty();
+                            }
+                        }
+                        RenameTarget::Session(sid) => {
+                            if let Some(s) = shell.data.find_session_mut(*sid) {
+                                s.title = new_name.clone();
+                                shell.mark_dirty();
+                            }
+                        }
                     }
                     shell.rename_input = None;
                     shell.rename_sub = None;

@@ -6,18 +6,24 @@ use gpui::{
     UTF16Selection, Window, div, prelude::*, px,
 };
 
-use crate::model::SessionId;
+use crate::model::{ProjectId, SessionId};
 use crate::ui::theme::Theme;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenameTarget {
+    Project(ProjectId),
+    Session(SessionId),
+}
 
 #[derive(Clone, Debug)]
 pub enum RenameInputEvent {
-    Commit(SessionId, String),
+    Commit(RenameTarget, String),
     Cancel,
 }
 
-/// Lightweight native-IME text input used for inline session renaming in the sidebar.
+/// Lightweight native-IME text input used for inline project & session renaming in the sidebar.
 pub struct RenameInput {
-    pub session_id: SessionId,
+    pub target: RenameTarget,
     text: String,
     marked_text: Option<String>,
     focus_handle: FocusHandle,
@@ -34,13 +40,13 @@ impl Focusable for RenameInput {
 
 impl RenameInput {
     pub fn new(
-        session_id: SessionId,
+        target: RenameTarget,
         initial_text: String,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
-            session_id,
+            target,
             text: initial_text,
             marked_text: None,
             focus_handle: cx.focus_handle(),
@@ -61,7 +67,7 @@ impl RenameInput {
             "enter" => {
                 let trimmed = self.text.trim().to_string();
                 if !trimmed.is_empty() {
-                    cx.emit(RenameInputEvent::Commit(self.session_id, trimmed));
+                    cx.emit(RenameInputEvent::Commit(self.target, trimmed));
                 } else {
                     cx.emit(RenameInputEvent::Cancel);
                 }
@@ -176,7 +182,7 @@ impl EntityInputHandler for RenameInput {
 }
 
 impl Render for RenameInput {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let display = match &self.marked_text {
             Some(m) => format!("{}{}|", self.text, m),
             None => format!("{}|", self.text),
@@ -184,7 +190,6 @@ impl Render for RenameInput {
         let entity = cx.entity().clone();
         let focus = self.focus_handle.clone();
 
-        // Register IME input handler via tiny canvas overlay inside the input box
         let ime_canvas = gpui::canvas(
             |_, _, _| (),
             move |bounds, _, window, cx| {
@@ -193,8 +198,6 @@ impl Render for RenameInput {
         )
         .absolute()
         .size_full();
-
-        let _ = window;
 
         div()
             .id("rename-input")
