@@ -4,12 +4,23 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub fn workspace_file_path() -> PathBuf {
+    if let Ok(custom_dir) = std::env::var("ONE_DATA_DIR") {
+        let trimmed = custom_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("workspace.json");
+        }
+    }
+    let folder_name = if cfg!(debug_assertions) {
+        "One-Dev"
+    } else {
+        "One"
+    };
     let base = dirs::data_dir().unwrap_or_else(|| {
         dirs::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join(".one")
     });
-    base.join("One").join("workspace.json")
+    base.join(folder_name).join("workspace.json")
 }
 
 pub fn load_workspace() -> WorkspaceData {
