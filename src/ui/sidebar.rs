@@ -81,8 +81,11 @@ impl AppShell {
                 let branch = self.git_branches.get(&project_id).cloned().flatten();
                 let session_count = project.sessions.len();
                 let is_renaming_project = renaming_target == Some(RenameTarget::Project(project_id));
-                let ai_summary = self.ai_summaries.get(&project_id).cloned();
-                let ai_expanded = self.ai_drawer_expanded.contains(&project_id);
+                let history_total = self
+                    .ai_summaries
+                    .get(&project_id)
+                    .map(|s| s.total())
+                    .unwrap_or(0);
 
                 let session_items: Vec<_> = if collapsed {
                     Vec::new()
@@ -188,9 +191,9 @@ impl AppShell {
                                                         .overflow_hidden()
                                                         .whitespace_nowrap()
                                                         .text_ellipsis()
-                                                        .text_size(px(12.5))
+                                                        .text_size(px(11.5))
                                                         .font_weight(if is_active {
-                                                            FontWeight::SEMIBOLD
+                                                            FontWeight::MEDIUM
                                                         } else {
                                                             FontWeight::NORMAL
                                                         })
@@ -394,8 +397,8 @@ impl AppShell {
                                                     .overflow_hidden()
                                                     .whitespace_nowrap()
                                                     .text_ellipsis()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_size(px(14.5))
+                                                    .font_weight(FontWeight::BOLD)
                                                     .text_color(self.theme.text_primary)
                                                     .child(project_name)
                                             })
@@ -431,6 +434,37 @@ impl AppShell {
                                                         .text_size(px(10.0))
                                                         .text_color(self.theme.text_muted)
                                                         .child(format!("{}", session_count)),
+                                                )
+                                            })
+                                            .when(history_total > 0, |el| {
+                                                el.child(
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "history-btn-{}",
+                                                            project_id
+                                                        )))
+                                                        .h(px(20.0))
+                                                        .px(px(6.0))
+                                                        .mr(px(2.0))
+                                                        .rounded(px(5.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(3.0))
+                                                        .bg(self.theme.sidebar_bg)
+                                                        .text_size(px(10.5))
+                                                        .text_color(self.theme.text_secondary)
+                                                        .hover(|s| {
+                                                            s.bg(self.theme.accent_soft)
+                                                                .text_color(self.theme.accent)
+                                                        })
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |shell, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                shell.open_history_modal(project_id, cx);
+                                                            }),
+                                                        )
+                                                        .child(format!("历史 {}", history_total)),
                                                 )
                                             })
                                             .child(
@@ -573,198 +607,7 @@ impl AppShell {
                                         .child(sp),
                                 )
                             })
-                            .when_some(
-                                ai_summary.as_ref().filter(|s| s.total() > 0).cloned(),
-                                |el, summary| {
-                                    el.child(
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "ai-summary-btn-{}",
-                                                project_id
-                                            )))
-                                            .mt(px(3.0))
-                                            .ml(px(14.0))
-                                            .px(px(6.0))
-                                            .py(px(3.0))
-                                            .rounded(px(5.0))
-                                            .bg(self.theme.sidebar_bg)
-                                            .hover(|s| s.bg(self.theme.session_row_hover))
-                                            .cursor(CursorStyle::PointingHand)
-                                            .flex()
-                                            .items_center()
-                                            .flex_wrap()
-                                            .gap(px(5.0))
-                                            .text_size(px(10.0))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |shell, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    shell.toggle_ai_drawer(project_id, cx);
-                                                }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_color(self.theme.text_secondary)
-                                                    .child(format!(
-                                                        "{} AI对话 {}",
-                                                        if ai_expanded { "▾" } else { "▸" },
-                                                        summary.total()
-                                                    )),
-                                            )
-                                            .when(summary.codex_count > 0, |el| {
-                                                el.child(
-                                                    div()
-                                                        .px(px(4.0))
-                                                        .rounded(px(3.0))
-                                                        .bg(rgba(0x34d399, 0.14))
-                                                        .text_color(rgb(0x34d399))
-                                                        .child(format!(
-                                                            "Codex {}",
-                                                            summary.codex_count
-                                                        )),
-                                                )
-                                            })
-                                            .when(summary.agy_cli_count > 0, |el| {
-                                                el.child(
-                                                    div()
-                                                        .px(px(4.0))
-                                                        .rounded(px(3.0))
-                                                        .bg(rgba(0x6b8cff, 0.16))
-                                                        .text_color(rgb(0x8db0ff))
-                                                        .child(format!(
-                                                            "AGY {}",
-                                                            summary.agy_cli_count
-                                                        )),
-                                                )
-                                            })
-                                            .when(summary.agy_desktop_count > 0, |el| {
-                                                el.child(
-                                                    div()
-                                                        .px(px(4.0))
-                                                        .rounded(px(3.0))
-                                                        .bg(rgba(0xc084fc, 0.16))
-                                                        .text_color(rgb(0xd8b4fe))
-                                                        .child(format!(
-                                                            "客户端 {}",
-                                                            summary.agy_desktop_count
-                                                        )),
-                                                )
-                                            }),
-                                    )
-                                },
-                            ),
                     )
-                    .when(ai_expanded, |el| {
-                        let items = ai_summary
-                            .as_ref()
-                            .map(|s| s.items.clone())
-                            .unwrap_or_default();
-                        if items.is_empty() {
-                            return el;
-                        }
-                        let rows: Vec<_> = items
-                            .into_iter()
-                            .map(|item| {
-                                let (badge_bg, badge_fg) = match item.source {
-                                    AiSource::Codex => (rgba(0x34d399, 0.15), rgb(0x34d399)),
-                                    AiSource::AgyCli => (rgba(0x6b8cff, 0.16), rgb(0x8db0ff)),
-                                    AiSource::AgyDesktop => (rgba(0xc084fc, 0.16), rgb(0xd8b4fe)),
-                                };
-                                let can_resume = item.source.resume_command(&item.id).is_some();
-                                let rel_time = WorkspaceData::format_relative_time(item.updated_at_secs);
-                                let item_id = item.id.clone();
-                                let item_title = item.title.clone();
-                                let item_source_label = item.source.short_label();
-                                let item_for_click = item.clone();
-
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "ai-item-{}-{}",
-                                        project_id, item_id
-                                    )))
-                                    .w_full()
-                                    .px(px(7.0))
-                                    .py(px(5.0))
-                                    .rounded(px(5.0))
-                                    .bg(self.theme.app_bg)
-                                    .when(can_resume, |row| {
-                                        row.cursor(CursorStyle::PointingHand)
-                                            .hover(|s| s.bg(self.theme.session_row_hover))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |shell, _, window, cx| {
-                                                    cx.stop_propagation();
-                                                    shell.open_ai_conversation_in_terminal(
-                                                        project_id,
-                                                        item_for_click.clone(),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }),
-                                            )
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(5.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .child(
-                                                div()
-                                                    .px(px(4.0))
-                                                    .py(px(1.0))
-                                                    .rounded(px(3.0))
-                                                    .flex_shrink_0()
-                                                    .bg(badge_bg)
-                                                    .text_color(badge_fg)
-                                                    .text_size(px(9.5))
-                                                    .child(item_source_label),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w(px(0.0))
-                                                    .overflow_hidden()
-                                                    .whitespace_nowrap()
-                                                    .text_ellipsis()
-                                                    .text_size(px(11.0))
-                                                    .text_color(self.theme.text_secondary)
-                                                    .child(item_title),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_size(px(9.5))
-                                            .text_color(self.theme.text_muted)
-                                            .child(rel_time),
-                                    )
-                            })
-                            .collect();
-
-                        el.child(
-                            div()
-                                .id(SharedString::from(format!("ai-drawer-{}", project_id)))
-                                .mt(px(4.0))
-                                .ml(px(10.0))
-                                .p(px(5.0))
-                                .max_h(px(210.0))
-                                .overflow_y_scroll()
-                                .rounded(px(6.0))
-                                .bg(self.theme.app_bg)
-                                .border_1()
-                                .border_color(self.theme.border)
-                                .flex()
-                                .flex_col()
-                                .gap(px(3.0))
-                                .children(rows),
-                        )
-                    })
                     .when(!collapsed, |el| {
                         el.child(
                             div()
@@ -906,6 +749,229 @@ impl AppShell {
                             } else {
                                 "自动归档: 关"
                             }),
+                    ),
+            )
+    }
+}
+
+impl AppShell {
+    /// Centered modal listing the project's historical Codex / AGY CLI / AGY client conversations.
+    pub(crate) fn render_history_modal(
+        &self,
+        project_id: ProjectId,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let project_name = self
+            .data
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        let summary = self.ai_summaries.get(&project_id).cloned().unwrap_or_default();
+
+        let rows: Vec<_> = summary
+            .items
+            .iter()
+            .cloned()
+            .map(|item| {
+                let (badge_bg, badge_fg) = match item.source {
+                    AiSource::Codex => (rgba(0x34d399, 0.15), rgb(0x34d399)),
+                    AiSource::AgyCli => (rgba(0x6b8cff, 0.16), rgb(0x8db0ff)),
+                    AiSource::AgyDesktop => (rgba(0xc084fc, 0.16), rgb(0xd8b4fe)),
+                };
+                let can_resume = item.source.resume_command(&item.id).is_some();
+                let rel_time = WorkspaceData::format_relative_time(item.updated_at_secs);
+                let item_id = item.id.clone();
+                let item_title = item.title.clone();
+                let source_label = item.source.short_label();
+                let item_for_click = item.clone();
+
+                div()
+                    .id(SharedString::from(format!("history-item-{}", item_id)))
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .when(can_resume, |row| {
+                        row.cursor(CursorStyle::PointingHand)
+                            .hover(|s| s.bg(self.theme.session_row_hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |shell, _, window, cx| {
+                                    cx.stop_propagation();
+                                    shell.history_modal = None;
+                                    shell.open_ai_conversation_in_terminal(
+                                        project_id,
+                                        item_for_click.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(
+                                div()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .flex_shrink_0()
+                                    .bg(badge_bg)
+                                    .text_color(badge_fg)
+                                    .text_size(px(10.0))
+                                    .child(source_label),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(12.5))
+                                    .text_color(if can_resume {
+                                        self.theme.text_primary
+                                    } else {
+                                        self.theme.text_muted
+                                    })
+                                    .child(item_title),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(10.5))
+                            .text_color(self.theme.text_muted)
+                            .child(if can_resume {
+                                rel_time
+                            } else {
+                                format!("{} · 仅客户端", rel_time)
+                            }),
+                    )
+            })
+            .collect();
+
+        div()
+            .id("history-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(0x000000, 0.56))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|shell, _, _, cx| {
+                    shell.history_modal = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("history-modal-card")
+                    .w(px(560.0))
+                    .max_h(px(560.0))
+                    .p(px(16.0))
+                    .rounded(px(12.0))
+                    .bg(self.theme.sidebar_bg)
+                    .border_1()
+                    .border_color(self.theme.border_focused)
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(self.theme.text_primary)
+                                            .child(format!("{} · 历史对话", project_name)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(self.theme.text_muted)
+                                            .child(format!(
+                                                "Codex {} · AGY {} · 客户端 {}",
+                                                summary.codex_count,
+                                                summary.agy_cli_count,
+                                                summary.agy_desktop_count
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("history-modal-close")
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .rounded(px(5.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor(CursorStyle::PointingHand)
+                                    .text_size(px(14.0))
+                                    .text_color(self.theme.text_muted)
+                                    .hover(|s| {
+                                        s.bg(self.theme.project_row_hover)
+                                            .text_color(self.theme.text_primary)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|shell, _, _, cx| {
+                                            cx.stop_propagation();
+                                            shell.history_modal = None;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("×"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(self.theme.text_muted)
+                            .child("点击 Codex / AGY 对话会在当前项目新开终端标签并恢复；客户端对话仅供查看。"),
+                    )
+                    .child(
+                        div()
+                            .id("history-modal-list")
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .when(rows.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .py(px(20.0))
+                                        .text_size(px(12.0))
+                                        .text_color(self.theme.text_muted)
+                                        .child("暂无历史对话"),
+                                )
+                            })
+                            .children(rows),
                     ),
             )
     }

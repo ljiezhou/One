@@ -73,7 +73,7 @@ pub struct AppShell {
     pub(crate) suggested_archive: Option<(SessionId, PathBuf)>,
     pub(crate) pending_link: Option<String>,
     pub(crate) ai_summaries: HashMap<ProjectId, ProjectAiSummary>,
-    pub(crate) ai_drawer_expanded: HashSet<ProjectId>,
+    pub(crate) history_modal: Option<ProjectId>,
     focus_handle: FocusHandle,
 }
 
@@ -129,7 +129,7 @@ impl AppShell {
             suggested_archive: None,
             pending_link: None,
             ai_summaries: HashMap::new(),
-            ai_drawer_expanded: HashSet::new(),
+            history_modal: None,
             focus_handle,
         };
 
@@ -909,10 +909,9 @@ impl AppShell {
         .detach();
     }
 
-    pub(crate) fn toggle_ai_drawer(&mut self, project_id: ProjectId, cx: &mut Context<Self>) {
-        if !self.ai_drawer_expanded.remove(&project_id) {
-            self.ai_drawer_expanded.insert(project_id);
-        }
+    pub(crate) fn open_history_modal(&mut self, project_id: ProjectId, cx: &mut Context<Self>) {
+        self.history_modal = Some(project_id);
+        self.refresh_ai_conversations(cx);
         cx.notify();
     }
 
@@ -1550,8 +1549,9 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
-        if ks.key == "escape" && self.pending_link.is_some() {
+        if ks.key == "escape" && (self.pending_link.is_some() || self.history_modal.is_some()) {
             self.pending_link = None;
+            self.history_modal = None;
             cx.notify();
             cx.stop_propagation();
             return;
@@ -1829,7 +1829,7 @@ impl AppShell {
                                                 cx.listener(move |shell, _, _, cx| {
                                                     cx.stop_propagation();
                                                     shell.data.sidebar_hidden = false;
-                                                    shell.toggle_ai_drawer(proj_id, cx);
+                                                    shell.open_history_modal(proj_id, cx);
                                                 }),
                                             )
                                             .child(label),
@@ -2292,7 +2292,9 @@ impl Render for AppShell {
 
         // Hide/suppress any native WKWebViews that are not visible, while dragging, or while modal dialog is open
         let visible_ids = self.visible_terminal_ids();
-        let hide_all_webviews = cx.has_active_drag() || self.pending_link.is_some();
+        let hide_all_webviews = cx.has_active_drag()
+            || self.pending_link.is_some()
+            || self.history_modal.is_some();
         for (bid, bview) in &self.browsers {
             let suppressed = hide_all_webviews || !visible_ids.contains(bid);
             bview.update(cx, |b, _| b.set_suppressed(suppressed));
@@ -2363,6 +2365,9 @@ impl Render for AppShell {
             )
             .when_some(pending_link, |el, url| {
                 el.child(self.render_link_modal(url, cx))
+            })
+            .when_some(self.history_modal, |el, pid| {
+                el.child(self.render_history_modal(pid, cx))
             })
     }
 }
