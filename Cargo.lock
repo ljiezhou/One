@@ -3747,10 +3747,12 @@ name = "one"
 version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
+ "base64 0.22.1",
  "crossbeam-channel",
  "dirs 6.0.0",
  "gpui",
  "gpui_platform",
+ "image",
  "libc",
  "parking_lot",
  "raw-window-handle",

@@ -59,7 +59,7 @@ pub fn parse_file_link(raw: &str, base_dir: Option<&Path>) -> Option<FileLinkTar
     let candidate = if expanded.is_absolute() {
         expanded
     } else if let Some(base) = base_dir {
-        base.join(&expanded)
+        resolve_relative_with_ancestors(base, &expanded)?
     } else {
         return None;
     };
@@ -73,6 +73,25 @@ pub fn parse_file_link(raw: &str, base_dir: Option<&Path>) -> Option<FileLinkTar
     } else {
         None
     }
+}
+
+/// Resolve a relative path against `base`, or up to 2 ancestor directories
+/// (handles terminals currently `cd`'d into a sub-module like `01_camera/com.whale.camera`
+/// while referencing a workspace-root doc like `相机反馈归档/工单台账.md`).
+fn resolve_relative_with_ancestors(base: &Path, rel: &Path) -> Option<PathBuf> {
+    let mut cur = Some(base);
+    for _ in 0..3 {
+        if let Some(dir) = cur {
+            let cand = dir.join(rel);
+            if cand.exists() {
+                return Some(cand);
+            }
+            cur = dir.parent();
+        } else {
+            break;
+        }
+    }
+    None
 }
 
 /// Detect a clickable local file path token (e.g. `~/.codex/AGENTS.md:48-52`, `/tmp/a.txt:10`,
@@ -90,10 +109,17 @@ pub fn find_file_path_at_col(
         byte_to_col.push((b, col));
     }
 
-    // Find the byte index corresponding to `target_col`
-    let hit_idx = byte_to_col.iter().position(|(_, c)| *c == target_col)?;
+    // Find the byte index corresponding to `target_col` (supporting 2-column CJK wide chars!)
+    let hit_idx = byte_to_col
+        .iter()
+        .rposition(|(_, c)| *c <= target_col)?;
+    let hit_col = byte_to_col[hit_idx].1;
     let hit_byte = byte_to_col[hit_idx].0;
     let hit_char = line[hit_byte..].chars().next()?;
+    let hit_char_w = unicode_width::UnicodeWidthChar::width(hit_char).unwrap_or(1).max(1);
+    if target_col >= hit_col + hit_char_w {
+        return None;
+    }
     if is_path_delimiter(hit_char) {
         return None;
     }
@@ -147,27 +173,81 @@ pub fn find_file_path_at_col(
         return None;
     }
 
-    // Validate that the referenced path actually exists on disk
-    let parsed = parse_file_link(token, base_dir)?;
-    if !parsed.path.exists() {
-        return None;
-    }
+    // Validate that the referenced path actually exists on disk.
+    // If two paths were glued together without a space (e.g. `反馈归档/工单台账.md相机反馈归档/工单台账.md`),
+    // also try splitting on known file extension boundaries around `hit_byte`.
+    let (resolved_token, tok_start_b, tok_end_b) =
+        if parse_file_link(token, base_dir).is_some_and(|p| p.path.exists()) {
+            (token, start_b, end_b)
+        } else if let Some((sub, sb, eb)) =
+            split_glued_path_token(&line, start_b, end_b, hit_byte, base_dir)
+        {
+            (sub, sb, eb)
+        } else {
+            return None;
+        };
 
     let col_start = byte_to_col
         .iter()
-        .find(|(b, _)| *b == start_b)
+        .find(|(b, _)| *b == tok_start_b)
         .map(|(_, c)| *c)?;
-    let col_end = byte_to_col
+    let (last_b, last_col) = byte_to_col
         .iter()
         .rev()
-        .find(|(b, _)| *b < end_b)
-        .map(|(_, c)| *c)?;
+        .find(|(b, _)| *b < tok_end_b)
+        .copied()?;
+    let last_ch_w = line[last_b..]
+        .chars()
+        .next()
+        .and_then(unicode_width::UnicodeWidthChar::width)
+        .unwrap_or(1)
+        .max(1);
+    let col_end = last_col + last_ch_w - 1;
 
     if target_col >= col_start && target_col <= col_end {
-        Some((token.to_string(), col_start, col_end))
+        Some((resolved_token.to_string(), col_start, col_end))
     } else {
         None
     }
+}
+
+fn split_glued_path_token<'a>(
+    line: &'a str,
+    start_b: usize,
+    end_b: usize,
+    hit_byte: usize,
+    base_dir: Option<&Path>,
+) -> Option<(&'a str, usize, usize)> {
+    const EXTS: &[&str] = &[
+        ".md", ".txt", ".rs", ".kt", ".kts", ".java", ".xml", ".json", ".yaml", ".yml", ".toml",
+        ".py", ".sh", ".ts", ".tsx", ".js", ".jsx", ".swift", ".gradle", ".png", ".jpg", ".jpeg",
+        ".webp", ".gif", ".html", ".css",
+    ];
+    let token = &line[start_b..end_b];
+    let mut split_points = vec![start_b];
+    for ext in EXTS {
+        let mut from = 0;
+        while let Some(pos) = token[from..].find(ext) {
+            let cut = start_b + from + pos + ext.len();
+            if cut < end_b && !split_points.contains(&cut) {
+                split_points.push(cut);
+            }
+            from += pos + ext.len();
+        }
+    }
+    split_points.push(end_b);
+    split_points.sort_unstable();
+
+    for w in split_points.windows(2) {
+        let (sb, eb) = (w[0], w[1]);
+        if hit_byte >= sb && hit_byte < eb {
+            let sub = &line[sb..eb];
+            if sub.contains('/') && parse_file_link(sub, base_dir).is_some_and(|p| p.path.exists()) {
+                return Some((sub, sb, eb));
+            }
+        }
+    }
+    None
 }
 
 pub fn is_image_path(path: &Path) -> bool {

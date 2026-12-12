@@ -75,6 +75,7 @@ impl AppShell {
             .map(|(project_idx, project)| {
                 let project_id = project.id;
                 let collapsed = project.collapsed;
+                let project_muted = project.notifications_muted;
                 let project_name = project.name.clone();
                 let drag_name = project_name.clone();
                 let drag_theme = preview_theme.clone();
@@ -572,6 +573,44 @@ impl AppShell {
                                             .child(
                                                 div()
                                                     .id(SharedString::from(format!(
+                                                        "mute-proj-{}",
+                                                        project_id
+                                                    )))
+                                                    .w(px(20.0))
+                                                    .h(px(20.0))
+                                                    .rounded(px(5.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(10.5))
+                                                    .bg(if project_muted {
+                                                        rgba(0xf59e0b, 0.16)
+                                                    } else {
+                                                        gpui::transparent_black()
+                                                    })
+                                                    .text_color(if project_muted {
+                                                        self.theme.status_attention
+                                                    } else {
+                                                        self.theme.text_muted
+                                                    })
+                                                    .hover(|s| {
+                                                        s.bg(self.theme.sidebar_bg)
+                                                            .text_color(self.theme.text_primary)
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |shell, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            shell.toggle_project_mute(
+                                                                project_id, cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child(if project_muted { "🔕" } else { "🔔" }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
                                                         "bind-dir-{}",
                                                         project_id
                                                     )))
@@ -903,6 +942,36 @@ impl AppShell {
                     )
                     .child(
                         div()
+                            .id("toggle-notify-complete")
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .cursor(CursorStyle::PointingHand)
+                            .bg(if self.data.notify_on_complete {
+                                self.theme.accent_soft
+                            } else {
+                                self.theme.project_row_bg
+                            })
+                            .text_color(if self.data.notify_on_complete {
+                                self.theme.accent
+                            } else {
+                                self.theme.text_muted
+                            })
+                            .hover(|s| s.bg(self.theme.project_row_hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|shell, _, _, cx| {
+                                    shell.toggle_notify_on_complete(cx);
+                                }),
+                            )
+                            .child(if self.data.notify_on_complete {
+                                "通知: 开"
+                            } else {
+                                "通知: 关"
+                            }),
+                    )
+                    .child(
+                        div()
                             .id("toggle-auto-archive")
                             .px(px(6.0))
                             .py(px(2.0))
@@ -1159,18 +1228,21 @@ impl AppShell {
 }
 
 impl AppShell {
-    /// Compact list of images pasted / dropped into this session's terminals.
-    /// Clicking a row opens the image in the right-side preview pane.
+    /// Collapsible list of images pasted / dropped into this session's terminals.
+    /// Collapsed by default (`▸ 图片 (N)`) so long sessions stay tidy; clicking a row previews it on the right.
     fn render_session_images(
         &self,
         session_id: SessionId,
         images: Vec<(TerminalId, PathBuf)>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let rows: Vec<_> = images
-            .into_iter()
-            .enumerate()
-            .map(|(idx, (tid, path))| {
+        let count = images.len();
+        let expanded = self.expanded_image_sessions.contains(&session_id);
+        let rows: Vec<_> = if expanded {
+            images
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (tid, path))| {
                 let name = path
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -1243,15 +1315,53 @@ impl AppShell {
                             .child("×"),
                     )
             })
-            .collect();
+            .collect()
+        } else {
+            Vec::new()
+        };
 
         div()
             .mt(px(5.0))
             .ml(px(12.0))
             .flex()
             .flex_col()
-            .gap(px(1.0))
-            .children(rows)
+            .gap(px(2.0))
+            .child(
+                div()
+                    .id(SharedString::from(format!("sess-img-toggle-{}", session_id)))
+                    .px(px(5.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .cursor(CursorStyle::PointingHand)
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(10.5))
+                    .text_color(self.theme.text_muted)
+                    .hover(|s| {
+                        s.bg(self.theme.project_row_hover)
+                            .text_color(self.theme.text_primary)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |shell, _, _, cx| {
+                            cx.stop_propagation();
+                            shell.toggle_session_images_expanded(session_id, cx);
+                        }),
+                    )
+                    .child(if expanded { "▾" } else { "▸" })
+                    .child(format!("图片 ({})", count)),
+            )
+            .when(expanded, |el| {
+                el.child(
+                    div()
+                        .pl(px(6.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .children(rows),
+                )
+            })
     }
 
     /// Confirmation modal when hiding/archiving a project that still has running AI conversations.

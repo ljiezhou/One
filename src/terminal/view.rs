@@ -9,7 +9,7 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::{CursorShape, Handler};
 use crossbeam_channel::Sender;
 use gpui::{
-    App, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, Element, ElementId,
+    App, Bounds, ClipboardEntry, ClipboardItem, Context, Corners, CursorStyle, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, ExternalPaths, FocusHandle,
     Focusable, Font, FontStyle, FontWeight, GlobalElementId, Hsla, ImageFormat, InspectorElementId,
     InteractiveElement, IntoElement, KeyDownEvent, Keystroke, LayoutId, MouseButton,
@@ -21,6 +21,7 @@ use gpui::{
 use crate::model::{TerminalId, TerminalStatus};
 use crate::services::file_link;
 use crate::terminal::backend::TerminalBackend;
+use crate::terminal::graphics::ImagePlacement;
 use crate::ui::theme::Theme;
 
 #[derive(Clone, Debug)]
@@ -66,6 +67,7 @@ struct Snapshot {
     cursor_row: Option<usize>,
     cursor_shape: CursorShape,
     cells: Vec<PaintedCell>,
+    images: Vec<ImagePlacement>,
 }
 
 pub struct TerminalView {
@@ -182,12 +184,50 @@ impl TerminalView {
                 changed = true;
             }
         }
-        if self.pasted_images.len() > 8 {
-            let overflow = self.pasted_images.len() - 8;
+        if self.pasted_images.len() > 24 {
+            let overflow = self.pasted_images.len() - 24;
             self.pasted_images.drain(0..overflow);
         }
         if changed {
             cx.emit(TerminalViewEvent::PastedImagesChanged);
+        }
+    }
+
+    /// Record any image(s) from the clipboard (used both by Cmd+V and Ctrl+V for Codex/AGY).
+    fn record_clipboard_images(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) {
+        for entry in item.entries() {
+            if let ClipboardEntry::ExternalPaths(ext) = entry {
+                self.track_pasted_images(ext.paths(), cx);
+                return;
+            }
+        }
+        for entry in item.entries() {
+            if let ClipboardEntry::Image(img) = entry {
+                if let Some(saved_path) = save_clipboard_image_to_temp(img.format, &img.bytes) {
+                    self.track_pasted_images(std::slice::from_ref(&saved_path), cx);
+                }
+                return;
+            }
+        }
+        if let Some(text) = item.text() {
+            let mut found = Vec::new();
+            for tok in text.split_whitespace() {
+                let cleaned = tok.trim_matches(|c| matches!(c, '\'' | '"' | '`' | ',' | ';'));
+                let unescaped = cleaned.replace("\\ ", " ");
+                let p = if let Some(rest) = unescaped.strip_prefix("~/") {
+                    dirs::home_dir()
+                        .map(|h| h.join(rest))
+                        .unwrap_or_else(|| PathBuf::from(&unescaped))
+                } else {
+                    PathBuf::from(&unescaped)
+                };
+                if file_link::is_image_path(&p) && p.exists() {
+                    found.push(p);
+                }
+            }
+            if !found.is_empty() {
+                self.track_pasted_images(&found, cx);
+            }
         }
     }
 
@@ -219,6 +259,7 @@ impl TerminalView {
         // 2. Plain text
         if let Some(text) = item.text() {
             if !text.is_empty() {
+                self.record_clipboard_images(item, cx);
                 self.paste_text(&text);
                 return;
             }
@@ -375,26 +416,42 @@ impl TerminalView {
         let grid_line = Line(viewport_row as i32 - display_offset);
         let grid = term.grid();
 
-        // 1. Check native OSC 8 hyperlink on the hovered cell first (used by agy, codex, claude, ls --hyperlink)
+        // 1. Check native OSC 8 hyperlink on the hovered cell first (used by agy, codex, claude, ls --hyperlink).
+        // Handle 2-column CJK wide chars where the right half (`WIDE_CHAR_SPACER`) may inherit from `col - 1`.
         let hovered_cell = &grid[grid_line][Column(col)];
-        if let Some(hl) = hovered_cell.hyperlink() {
+        let effective_col = if hovered_cell.hyperlink().is_none()
+            && hovered_cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+            && col > 0
+        {
+            col - 1
+        } else {
+            col
+        };
+        if let Some(hl) = grid[grid_line][Column(effective_col)].hyperlink() {
             let uri = hl.uri().to_string();
-            let mut start = col;
+            let mut start = effective_col;
             while start > 0 {
-                if grid[grid_line][Column(start - 1)]
-                    .hyperlink()
-                    .is_some_and(|h| h.uri() == uri)
+                let prev = &grid[grid_line][Column(start - 1)];
+                if prev.hyperlink().is_some_and(|h| h.uri() == uri)
+                    || (prev.flags.contains(Flags::WIDE_CHAR_SPACER)
+                        && start >= 2
+                        && grid[grid_line][Column(start - 2)]
+                            .hyperlink()
+                            .is_some_and(|h| h.uri() == uri))
                 {
                     start -= 1;
                 } else {
                     break;
                 }
             }
-            let mut end = col;
+            let mut end = effective_col;
             while end + 1 < cols {
-                if grid[grid_line][Column(end + 1)]
-                    .hyperlink()
-                    .is_some_and(|h| h.uri() == uri)
+                let next = &grid[grid_line][Column(end + 1)];
+                if next.hyperlink().is_some_and(|h| h.uri() == uri)
+                    || next.flags.contains(Flags::WIDE_CHAR_SPACER)
+                        && grid[grid_line][Column(end)]
+                            .hyperlink()
+                            .is_some_and(|h| h.uri() == uri)
                 {
                     end += 1;
                 } else {
@@ -426,6 +483,18 @@ impl TerminalView {
                 col_start,
                 col_end,
             });
+        }
+
+        // 2.5. Detect `[Image #N]` placeholders (Codex / AGY) mapped to pasted images in this terminal
+        if let Some((img_idx, col_start, col_end)) = find_image_tag_at_col(&row_chars, col) {
+            if let Some(path) = img_idx.checked_sub(1).and_then(|i| self.pasted_images.get(i)) {
+                return Some(HoveredLink {
+                    url: path.to_string_lossy().into_owned(),
+                    row: viewport_row,
+                    col_start,
+                    col_end,
+                });
+            }
         }
 
         // 3. Fallback: detect plain-text local file path (`~/...`, `/...`, `src/foo.rs:10-20`)
@@ -690,6 +759,17 @@ impl TerminalView {
             return;
         }
 
+        // Ctrl+V in Codex CLI reads the macOS clipboard directly; mirror-record any image so `[Image #N]` is clickable!
+        if ks.modifiers.control
+            && !ks.modifiers.alt
+            && !ks.modifiers.platform
+            && ks.key.eq_ignore_ascii_case("v")
+        {
+            if let Some(item) = cx.read_from_clipboard() {
+                self.record_clipboard_images(&item, cx);
+            }
+        }
+
         let mode = *self.backend.term.lock().mode();
         if let Some(bytes) = encode_non_printable_or_modified_key(ks, mode) {
             // Scroll back to bottom when typing
@@ -789,6 +869,10 @@ impl TerminalView {
             });
         }
 
+        let images = self
+            .backend
+            .active_images(mode.contains(TermMode::ALT_SCREEN));
+
         Snapshot {
             rows,
             display_offset,
@@ -797,6 +881,7 @@ impl TerminalView {
             cursor_row,
             cursor_shape,
             cells,
+            images,
         }
     }
 }
@@ -1252,6 +1337,66 @@ impl Element for TerminalCanvas {
                 );
                 let pos = point(origin_x + metrics.cell_width * start_col as f32, y);
                 let _ = shaped.paint(pos, metrics.line_height, TextAlign::Left, None, window, cx);
+            }
+        }
+
+        // 3.2 Paint Kitty Graphics inline images (Codex A.png/B.png preview, yazi, viu, chafa, etc.)
+        if !snapshot.images.is_empty() {
+            let cw = f32::from(metrics.cell_width).max(1.0);
+            let lh = f32::from(metrics.line_height).max(1.0);
+            let scale = window.scale_factor().max(1.0);
+            let max_w = (f32::from(bounds.size.width) - 16.0).max(cw);
+            let max_h = (f32::from(bounds.size.height) - 12.0).max(lh);
+
+            for img in &snapshot.images {
+                let row_i32 = if img.alt_screen {
+                    img.grid_row
+                } else {
+                    img.grid_row + snapshot.display_offset as i32
+                };
+                if row_i32 >= snapshot.rows as i32 {
+                    continue;
+                }
+                let x = origin_x + metrics.cell_width * img.col as f32;
+                let y = origin_y + metrics.line_height * row_i32 as f32;
+
+                let nat_w = (img.pixel_width as f32 / scale).max(1.0);
+                let nat_h = (img.pixel_height as f32 / scale).max(1.0);
+                let aspect = nat_w / nat_h;
+
+                let (box_w, box_h) = match (img.cols, img.rows) {
+                    (Some(c), Some(r)) => (c as f32 * cw, r as f32 * lh),
+                    (Some(c), None) => {
+                        let w = c as f32 * cw;
+                        (w, (w / aspect).min(max_h))
+                    }
+                    (None, Some(r)) => {
+                        let h = r as f32 * lh;
+                        ((h * aspect).min(max_w), h)
+                    }
+                    (None, None) => (nat_w.min(max_w), nat_h.min(max_h)),
+                };
+
+                // Aspect-fit inside the requested cell box (centered) so images never stretch
+                let (draw_w, draw_h) = if box_w / box_h.max(1.0) > aspect {
+                    let h = box_h;
+                    (h * aspect, h)
+                } else {
+                    let w = box_w;
+                    (w, w / aspect)
+                };
+                let draw_x = x + px(((box_w - draw_w) * 0.5).max(0.0));
+                let draw_y = y + px(((box_h - draw_h) * 0.5).max(0.0));
+                let draw_bounds = Bounds::new(point(draw_x, draw_y), size(px(draw_w), px(draw_h)));
+
+                let _ = window.paint_image(
+                    draw_bounds,
+                    draw_bounds,
+                    Corners::all(px(0.0)),
+                    img.render_image.clone(),
+                    0,
+                    false,
+                );
             }
         }
 
@@ -1750,4 +1895,48 @@ mod tests {
         assert!(start <= 12 && 12 <= end);
         assert!(find_url_at_col(&chars, 0).is_none());
     }
+
+    #[test]
+    fn detects_image_placeholder_tags_on_row() {
+        let s = "> /Users/me/base-2.apk [Image #1] [Image #2]";
+        let chars: Vec<(usize, char)> = s.chars().enumerate().collect();
+        let (idx1, s1, e1) = find_image_tag_at_col(&chars, 26).unwrap();
+        assert_eq!(idx1, 1);
+        assert_eq!(&s[s1..=e1], "[Image #1]");
+
+        let (idx2, s2, e2) = find_image_tag_at_col(&chars, 38).unwrap();
+        assert_eq!(idx2, 2);
+        assert_eq!(&s[s2..=e2], "[Image #2]");
+
+        assert!(find_image_tag_at_col(&chars, 5).is_none());
+    }
+}
+
+/// Detect `[Image #N]` (1-based index) on a terminal row at `target_col`.
+fn find_image_tag_at_col(row_chars: &[(usize, char)], target_col: usize) -> Option<(usize, usize, usize)> {
+    let text: String = row_chars.iter().map(|(_, c)| *c).collect();
+    let mut search_from = 0usize;
+    while let Some(rel_start) = text[search_from..].find("[Image #") {
+        let byte_start = search_from + rel_start;
+        let after_prefix = byte_start + "[Image #".len();
+        if let Some(rel_close) = text[after_prefix..].find(']') {
+            let num_str = &text[after_prefix..after_prefix + rel_close];
+            let byte_end = after_prefix + rel_close; // index of ']'
+            if !num_str.is_empty() && num_str.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(idx) = num_str.parse::<usize>() {
+                    let char_start = text[..byte_start].chars().count();
+                    let char_end = text[..byte_end].chars().count();
+                    let col_start = row_chars.get(char_start)?.0;
+                    let col_end = row_chars.get(char_end)?.0;
+                    if target_col >= col_start && target_col <= col_end {
+                        return Some((idx, col_start, col_end));
+                    }
+                }
+            }
+            search_from = byte_end + 1;
+        } else {
+            break;
+        }
+    }
+    None
 }

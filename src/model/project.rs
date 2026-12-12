@@ -83,6 +83,8 @@ pub struct Project {
     pub collapsed: bool,
     #[serde(default)]
     pub archived: bool,
+    #[serde(default)]
+    pub notifications_muted: bool,
     pub sessions: Vec<Session>,
 }
 
@@ -102,6 +104,7 @@ impl Project {
             root_path: Some(root_path),
             collapsed: false,
             archived: false,
+            notifications_muted: false,
             sessions: vec![first_session],
         }
     }
@@ -120,6 +123,7 @@ impl Project {
             root_path: Some(root_path),
             collapsed: false,
             archived: false,
+            notifications_muted: false,
             sessions: Vec::new(),
         }
     }
@@ -133,6 +137,7 @@ impl Project {
             root_path: None,
             collapsed: false,
             archived: false,
+            notifications_muted: false,
             sessions: vec![first_session],
         }
     }
@@ -194,6 +199,8 @@ pub struct WorkspaceData {
     pub font_size: f32,
     #[serde(default = "default_auto_archive")]
     pub auto_archive: bool,
+    #[serde(default = "default_notify_on_complete")]
+    pub notify_on_complete: bool,
     #[serde(default)]
     pub link_open_mode: LinkOpenMode,
 }
@@ -210,6 +217,10 @@ fn default_auto_archive() -> bool {
     true
 }
 
+fn default_notify_on_complete() -> bool {
+    true
+}
+
 impl Default for WorkspaceData {
     fn default() -> Self {
         let default_project = Project::new_unbound("自由工作区");
@@ -221,6 +232,7 @@ impl Default for WorkspaceData {
             sidebar_hidden: false,
             font_size: default_font_size(),
             auto_archive: true,
+            notify_on_complete: true,
             link_open_mode: LinkOpenMode::Ask,
         }
     }

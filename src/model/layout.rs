@@ -263,6 +263,23 @@ impl SplitNode {
             .collect()
     }
 
+    /// Attach `new_pane` at the far-right edge of the entire layout tree (never sandwiched in the middle).
+    pub fn dock_at_right_edge(&mut self, new_pane: Pane, ratio: f32) {
+        let placeholder = SplitNode::Leaf(Pane {
+            id: Uuid::nil(),
+            tabs: Vec::new(),
+            active_tab: 0,
+        });
+        let existing = std::mem::replace(self, placeholder);
+        *self = SplitNode::Split {
+            id: Uuid::new_v4(),
+            direction: SplitDirection::Horizontal,
+            ratio: ratio.clamp(0.2, 0.85),
+            first: Box::new(existing),
+            second: Box::new(SplitNode::Leaf(new_pane)),
+        };
+    }
+
     pub fn terminal_count(&self) -> usize {
         self.all_panes().into_iter().map(|p| p.tabs.len()).sum()
     }

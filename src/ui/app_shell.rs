@@ -16,7 +16,7 @@ use crate::model::{
 };
 use crate::services::ai_conversations::{self, AiConversationItem, ProjectAiSummary};
 use crate::services::file_link::{self, FileLinkTarget};
-use crate::services::{git, project_detect};
+use crate::services::{git, notify, project_detect};
 use crate::terminal::{TerminalView, TerminalViewEvent};
 use crate::ui::browser_view::{self, BrowserView};
 use crate::ui::file_preview::FilePreviewView;
@@ -43,6 +43,10 @@ pub(crate) struct RuntimeTerminalMeta {
     pub status: TerminalStatus,
     pub fg_process: Option<String>,
     pub recent_output: bool,
+    pub ai_active_ticks: u16,
+    pub ai_idle_ticks: u16,
+    pub ai_notified_idle: bool,
+    pub ai_notified_attention: bool,
 }
 
 impl Default for RuntimeTerminalMeta {
@@ -51,6 +55,10 @@ impl Default for RuntimeTerminalMeta {
             status: TerminalStatus::Idle,
             fg_process: None,
             recent_output: false,
+            ai_active_ticks: 0,
+            ai_idle_ticks: 0,
+            ai_notified_idle: false,
+            ai_notified_attention: false,
         }
     }
 }
@@ -109,6 +117,8 @@ pub struct AppShell {
     pub(crate) history_modal: Option<ProjectId>,
     pub(crate) pending_archive_project: Option<ProjectId>,
     pub(crate) archived_projects_modal: bool,
+    pub(crate) expanded_image_sessions: HashSet<SessionId>,
+    pub(crate) window_active: bool,
     focus_handle: FocusHandle,
 }
 
@@ -167,6 +177,8 @@ impl AppShell {
             history_modal: None,
             pending_archive_project: None,
             archived_projects_modal: false,
+            expanded_image_sessions: HashSet::new(),
+            window_active: true,
             focus_handle,
         };
 
@@ -175,6 +187,10 @@ impl AppShell {
         shell.focus_active_terminal(window, cx);
         shell.refresh_ai_conversations(cx);
         shell.start_background_loops(ui_wakeup_rx, cx);
+        cx.observe_window_activation(window, |shell, window, _| {
+            shell.window_active = window.is_window_active();
+        })
+        .detach();
 
         shell
     }
@@ -236,6 +252,7 @@ impl AppShell {
                     let mut ui_changed = false;
 
                     // Inspect live status, titles, and CWDs of all running terminals
+                    let visible_ids = shell.visible_terminal_ids();
                     let ids: Vec<TerminalId> = shell.terminals.keys().copied().collect();
                     for id in ids {
                         let Some(view) = shell.terminals.get(&id).cloned() else {
@@ -249,21 +266,16 @@ impl AppShell {
                             (st, fg, title, cwd, v.is_recently_active())
                         };
 
-                        let prev = shell.terminal_meta.entry(id).or_default();
-                        if prev.status != status
-                            || prev.fg_process != fg_process
-                            || prev.recent_output != recent
-                        {
-                            prev.status = status;
-                            prev.fg_process = fg_process.clone();
-                            prev.recent_output = recent;
-                            ui_changed = true;
-                        }
-
-                        // Sync dynamic tab title & CWD into workspace model
+                        // Sync dynamic tab title & CWD into workspace model and capture owner names + mute state
+                        let mut owner_info: Option<(String, String, bool)> = None;
                         for project in &mut shell.data.projects {
                             for session in &mut project.sessions {
                                 if let Some(tab) = session.layout.find_tab_mut(id) {
+                                    owner_info = Some((
+                                        project.name.clone(),
+                                        session.title.clone(),
+                                        project.notifications_muted,
+                                    ));
                                     if let Some(new_cwd) = &cwd {
                                         if &tab.cwd != new_cwd {
                                             tab.cwd = new_cwd.clone();
@@ -292,6 +304,73 @@ impl AppShell {
                                     }
                                 }
                             }
+                        }
+
+                        let prev = shell.terminal_meta.entry(id).or_default();
+                        if prev.status != status
+                            || prev.fg_process != fg_process
+                            || prev.recent_output != recent
+                        {
+                            prev.status = status;
+                            prev.fg_process = fg_process.clone();
+                            prev.recent_output = recent;
+                            ui_changed = true;
+                        }
+
+                        // Detect AI conversation completion / attention -> notify only when in background or non-active session
+                        let is_watched_in_foreground =
+                            shell.window_active && visible_ids.contains(&id);
+                        if let Some(ai_proc) = fg_process.as_deref().filter(|n| is_ai_process(n)) {
+                            let mut trigger: Option<(&'static str, &'static str)> = None;
+                            if status == TerminalStatus::Attention {
+                                if !prev.ai_notified_attention {
+                                    prev.ai_notified_attention = true;
+                                    trigger = Some(("需要处理", "AI 对话正在等待你的确认或输入"));
+                                }
+                            } else {
+                                prev.ai_notified_attention = false;
+                            }
+
+                            if recent {
+                                prev.ai_active_ticks = prev.ai_active_ticks.saturating_add(1);
+                                prev.ai_idle_ticks = 0;
+                                if prev.ai_active_ticks >= 4 {
+                                    prev.ai_notified_idle = false;
+                                }
+                            } else if prev.ai_active_ticks >= 4 && !prev.ai_notified_idle {
+                                prev.ai_idle_ticks = prev.ai_idle_ticks.saturating_add(1);
+                                if prev.ai_idle_ticks >= 3 {
+                                    prev.ai_notified_idle = true;
+                                    prev.ai_active_ticks = 0;
+                                    if trigger.is_none() {
+                                        trigger = Some(("已完成", "AI 对话已完成，可以回来查看结果"));
+                                    }
+                                }
+                            } else if prev.ai_active_ticks < 4 {
+                                prev.ai_active_ticks = 0;
+                            }
+
+                            if let Some((tag, body)) = trigger {
+                                let (proj_name, sess_title, proj_muted) = owner_info
+                                    .unwrap_or_else(|| {
+                                        ("工作区".to_string(), "会话".to_string(), false)
+                                    });
+                                if shell.data.notify_on_complete
+                                    && !proj_muted
+                                    && !is_watched_in_foreground
+                                {
+                                    notify::send_notification(
+                                        format!("One · {}", proj_name),
+                                        format!("{} · {} {}", sess_title, ai_proc, tag),
+                                        body,
+                                    );
+                                }
+                            }
+                        } else {
+                            prev.ai_active_ticks = 0;
+                            prev.ai_idle_ticks = 0;
+                            prev.ai_notified_idle = false;
+                            prev.ai_notified_attention = false;
                         }
                     }
 
@@ -568,17 +647,28 @@ impl AppShell {
         }
 
         // Local file link (`file://...#L48-L52`, `~/...`, `/...`, or relative path)
-        let base_dir = self.data.active_session().map(|(proj, session)| {
-            let pane_id = session.focused_pane_id;
-            let live = self.current_cwd_for_pane(pane_id, cx);
-            if live.is_dir() {
-                live
-            } else {
-                proj.effective_root()
+        let (live_cwd, proj_root) = match self.data.active_session() {
+            Some((proj, session)) => {
+                let pane_id = session.focused_pane_id;
+                let live = self.current_cwd_for_pane(pane_id, cx);
+                (
+                    if live.is_dir() { Some(live) } else { None },
+                    Some(proj.effective_root()),
+                )
             }
-        });
+            None => (None, None),
+        };
 
-        if let Some(target) = file_link::parse_file_link(&url, base_dir.as_deref()) {
+        let parsed = live_cwd
+            .as_deref()
+            .and_then(|d| file_link::parse_file_link(&url, Some(d)))
+            .or_else(|| {
+                proj_root
+                    .as_deref()
+                    .and_then(|d| file_link::parse_file_link(&url, Some(d)))
+            });
+
+        if let Some(target) = parsed {
             if target.path.is_dir() || file_link::is_external_only_binary(&target.path) {
                 browser_view::reveal_local_path(&target.path);
             } else if alt_pressed {
@@ -598,17 +688,28 @@ impl AppShell {
             return;
         }
 
-        let base_dir = self.data.active_session().map(|(proj, session)| {
-            let pane_id = session.focused_pane_id;
-            let live = self.current_cwd_for_pane(pane_id, cx);
-            if live.is_dir() {
-                live
-            } else {
-                proj.effective_root()
+        let (live_cwd, proj_root) = match self.data.active_session() {
+            Some((proj, session)) => {
+                let pane_id = session.focused_pane_id;
+                let live = self.current_cwd_for_pane(pane_id, cx);
+                (
+                    if live.is_dir() { Some(live) } else { None },
+                    Some(proj.effective_root()),
+                )
             }
-        });
+            None => (None, None),
+        };
 
-        if let Some(target) = file_link::parse_file_link(&url, base_dir.as_deref()) {
+        let parsed = live_cwd
+            .as_deref()
+            .and_then(|d| file_link::parse_file_link(&url, Some(d)))
+            .or_else(|| {
+                proj_root
+                    .as_deref()
+                    .and_then(|d| file_link::parse_file_link(&url, Some(d)))
+            });
+
+        if let Some(target) = parsed {
             browser_view::reveal_local_path(&target.path);
         }
     }
@@ -693,14 +794,9 @@ impl AppShell {
             let new_pane = Pane::new(preview_tab);
             let new_pane_id = new_pane.id;
             if let Some(session) = self.data.active_session_mut() {
-                let target_pane = session.focused_pane_id;
-                if session
-                    .layout
-                    .split_pane(target_pane, SplitDirection::Horizontal, new_pane)
-                {
-                    session.focused_pane_id = new_pane_id;
-                    session.touch();
-                }
+                session.layout.dock_at_right_edge(new_pane, 0.68);
+                session.focused_pane_id = new_pane_id;
+                session.touch();
             }
         }
 
@@ -742,14 +838,9 @@ impl AppShell {
             let new_pane = Pane::new(browser_tab);
             let new_pane_id = new_pane.id;
             if let Some(session) = self.data.active_session_mut() {
-                let target_pane = session.focused_pane_id;
-                if session
-                    .layout
-                    .split_pane(target_pane, SplitDirection::Horizontal, new_pane)
-                {
-                    session.focused_pane_id = new_pane_id;
-                    session.touch();
-                }
+                session.layout.dock_at_right_edge(new_pane, 0.68);
+                session.focused_pane_id = new_pane_id;
+                session.touch();
             }
         }
 
@@ -923,6 +1014,31 @@ impl AppShell {
         self.data.auto_archive = !self.data.auto_archive;
         self.pending_archive.clear();
         self.mark_dirty();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_notify_on_complete(&mut self, cx: &mut Context<Self>) {
+        self.data.notify_on_complete = !self.data.notify_on_complete;
+        self.mark_dirty();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_project_mute(&mut self, project_id: ProjectId, cx: &mut Context<Self>) {
+        if let Some(p) = self.data.projects.iter_mut().find(|p| p.id == project_id) {
+            p.notifications_muted = !p.notifications_muted;
+            self.mark_dirty();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_session_images_expanded(
+        &mut self,
+        session_id: SessionId,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.expanded_image_sessions.remove(&session_id) {
+            self.expanded_image_sessions.insert(session_id);
+        }
         cx.notify();
     }
 
@@ -2471,6 +2587,7 @@ impl Render for AppShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport = window.viewport_size();
         self.last_window_size = (f32::from(viewport.width), f32::from(viewport.height));
+        self.window_active = window.is_window_active();
 
         // Hide/suppress any native WKWebViews that are not visible, while dragging, or while modal dialog is open
         let visible_ids = self.visible_terminal_ids();
