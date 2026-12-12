@@ -81,6 +81,8 @@ pub struct Project {
     pub root_path: Option<PathBuf>,
     #[serde(default)]
     pub collapsed: bool,
+    #[serde(default)]
+    pub archived: bool,
     pub sessions: Vec<Session>,
 }
 
@@ -99,6 +101,7 @@ impl Project {
             name,
             root_path: Some(root_path),
             collapsed: false,
+            archived: false,
             sessions: vec![first_session],
         }
     }
@@ -116,6 +119,7 @@ impl Project {
             name,
             root_path: Some(root_path),
             collapsed: false,
+            archived: false,
             sessions: Vec::new(),
         }
     }
@@ -128,6 +132,7 @@ impl Project {
             name: name.into(),
             root_path: None,
             collapsed: false,
+            archived: false,
             sessions: vec![first_session],
         }
     }
@@ -246,6 +251,12 @@ impl WorkspaceData {
             .or_else(|| {
                 self.projects
                     .iter()
+                    .filter(|p| !p.archived)
+                    .find_map(|p| p.sessions.first().map(|s| (p, s)))
+            })
+            .or_else(|| {
+                self.projects
+                    .iter()
                     .find_map(|p| p.sessions.first().map(|s| (p, s)))
             })
     }
@@ -286,6 +297,7 @@ impl WorkspaceData {
             .iter_mut()
             .find(|p| p.root_path.as_deref() == Some(root_path.as_path()))
         {
+            existing.archived = false;
             existing.collapsed = false;
             let project_id = existing.id;
             let session_id = if let Some(s) = existing.sessions.first() {
@@ -373,6 +385,7 @@ impl WorkspaceData {
 
         let (target_project_id, created_new) = if let Some(target_idx) = existing_target_idx {
             let target = &mut self.projects[target_idx];
+            target.archived = false;
             target.collapsed = false;
             target.sessions.insert(0, session);
             (target.id, false)
@@ -438,9 +451,48 @@ impl WorkspaceData {
             self.active_session_id = self
                 .projects
                 .iter()
+                .filter(|p| !p.archived)
                 .find_map(|p| p.sessions.first().map(|s| s.id));
         }
         removed_terminals
+    }
+
+    #[cfg(test)]
+    pub fn visible_project_count(&self) -> usize {
+        self.projects.iter().filter(|p| !p.archived).count()
+    }
+
+    pub fn archived_project_count(&self) -> usize {
+        self.projects.iter().filter(|p| p.archived).count()
+    }
+
+    /// Archive (hide) or restore a project.
+    /// When archiving the project that owns `active_session_id`, switches to the first visible project's session.
+    pub fn set_project_archived(&mut self, project_id: ProjectId, archived: bool) {
+        let mut affected_sessions: Vec<SessionId> = Vec::new();
+        if let Some(p) = self.projects.iter_mut().find(|p| p.id == project_id) {
+            p.archived = archived;
+            if !archived {
+                p.collapsed = false;
+                if p.sessions.is_empty() {
+                    p.add_session(None);
+                }
+            }
+            affected_sessions = p.sessions.iter().map(|s| s.id).collect();
+        }
+        if archived {
+            if let Some(active) = self.active_session_id {
+                if affected_sessions.contains(&active) {
+                    self.active_session_id = self
+                        .projects
+                        .iter()
+                        .filter(|p| !p.archived)
+                        .find_map(|p| p.sessions.first().map(|s| s.id));
+                }
+            }
+        } else if let Some(first_sid) = affected_sessions.first().copied() {
+            self.active_session_id = Some(first_sid);
+        }
     }
 
     /// Remove a project and return all terminal IDs that belonged to its sessions.
@@ -456,6 +508,7 @@ impl WorkspaceData {
                     self.active_session_id = self
                         .projects
                         .iter()
+                        .filter(|p| !p.archived)
                         .find_map(|p| p.sessions.first().map(|s| s.id));
                 }
             }
@@ -528,5 +581,30 @@ mod tests {
         assert!(!data.reorder_project(p1, 1));
         assert!(!data.reorder_project(p1, 2));
         assert_eq!(ids(&data), vec![p0, p1, p2]);
+    }
+
+    #[test]
+    fn archive_and_restore_project_switches_active_session() {
+        let mut data = WorkspaceData::default();
+        let p0 = data.projects[0].id;
+        let s0 = data.projects[0].sessions[0].id;
+        let (p1, s1) = data.create_blank_project();
+        assert_eq!(data.active_session_id, Some(s1));
+        assert_eq!(data.visible_project_count(), 2);
+        assert_eq!(data.archived_project_count(), 0);
+
+        // Archiving active project p1 falls back to visible p0's session
+        data.set_project_archived(p1, true);
+        assert_eq!(data.visible_project_count(), 1);
+        assert_eq!(data.archived_project_count(), 1);
+        assert_eq!(data.active_session_id, Some(s0));
+        assert!(data.projects.iter().find(|p| p.id == p1).unwrap().archived);
+        assert!(!data.projects.iter().find(|p| p.id == p0).unwrap().archived);
+
+        // Restoring p1 makes it visible and selects its session again
+        data.set_project_archived(p1, false);
+        assert_eq!(data.visible_project_count(), 2);
+        assert_eq!(data.archived_project_count(), 0);
+        assert_eq!(data.active_session_id, Some(s1));
     }
 }

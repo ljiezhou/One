@@ -1,13 +1,14 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gpui::{
     ClickEvent, Context, CursorStyle, FontWeight, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, SharedString, Window, div, prelude::*, px,
 };
 
-use crate::model::{ProjectId, WorkspaceData};
+use crate::model::{ProjectId, SessionId, TerminalId, WorkspaceData};
+use crate::services::file_link::FileLinkTarget;
 use crate::services::ai_conversations::AiSource;
-use crate::ui::app_shell::AppShell;
+use crate::ui::app_shell::{AppShell, ProjectAiState};
 use crate::ui::rename_input::RenameTarget;
 use crate::ui::theme::{Theme, rgb, rgba};
 
@@ -70,6 +71,7 @@ impl AppShell {
             .projects
             .iter()
             .enumerate()
+            .filter(|(_, p)| !p.archived)
             .map(|(project_idx, project)| {
                 let project_id = project.id;
                 let collapsed = project.collapsed;
@@ -86,6 +88,23 @@ impl AppShell {
                     .get(&project_id)
                     .map(|s| s.total())
                     .unwrap_or(0);
+                let (ai_state, ai_count, ai_sample) = self.project_ai_state(project_id);
+                let (ai_state_fg, ai_state_bg) = match ai_state {
+                    ProjectAiState::Attention => {
+                        (self.theme.status_attention, rgba(0xf59e0b, 0.14))
+                    }
+                    ProjectAiState::Running => (self.theme.status_running, rgba(0x34d399, 0.14)),
+                    ProjectAiState::Idle => (rgb(0x7aa2f7), rgba(0x7aa2f7, 0.14)),
+                    ProjectAiState::NoAi => (self.theme.text_muted, self.theme.sidebar_bg),
+                };
+                let ai_state_label = match (ai_state, ai_sample) {
+                    (ProjectAiState::NoAi, _) => ai_state.label().to_string(),
+                    (_, Some(name)) if ai_count > 1 => {
+                        format!("{} · {} 等 {} 个", ai_state.label(), name, ai_count)
+                    }
+                    (_, Some(name)) => format!("{} · {}", ai_state.label(), name),
+                    (_, None) => ai_state.label().to_string(),
+                };
 
                 let session_items: Vec<_> = if collapsed {
                     Vec::new()
@@ -106,6 +125,16 @@ impl AppShell {
                                 Some(proc_name) => format!("{} · {}", status.label(), proc_name),
                                 None => status.label().to_string(),
                             };
+                            let session_images: Vec<(TerminalId, PathBuf)> = session
+                                .all_terminal_ids()
+                                .into_iter()
+                                .filter_map(|tid| {
+                                    self.terminals
+                                        .get(&tid)
+                                        .map(|v| (tid, v.read(cx).pasted_images().to_vec()))
+                                })
+                                .flat_map(|(tid, imgs)| imgs.into_iter().map(move |p| (tid, p)))
+                                .collect();
                             let badge_text = if pane_count > 1 {
                                 format!("{}分屏/{}终端", pane_count, term_count)
                             } else if term_count > 1 {
@@ -304,6 +333,13 @@ impl AppShell {
                                             )
                                         }),
                                 )
+                                .when(!session_images.is_empty(), |el| {
+                                    el.child(self.render_session_images(
+                                        sid,
+                                        session_images.clone(),
+                                        cx,
+                                    ))
+                                })
                         })
                         .collect()
                 };
@@ -394,28 +430,14 @@ impl AppShell {
                                                     )
                                             } else {
                                                 div()
-                                                    .overflow_hidden()
-                                                    .whitespace_nowrap()
-                                                    .text_ellipsis()
-                                                    .text_size(px(14.5))
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .whitespace_normal()
+                                                    .text_size(px(16.5))
+                                                    .line_height(px(21.0))
                                                     .font_weight(FontWeight::BOLD)
                                                     .text_color(self.theme.text_primary)
                                                     .child(project_name)
-                                            })
-                                            .when(!is_renaming_project, |el| {
-                                                el.when_some(branch, |el, br| {
-                                                    el.child(
-                                                        div()
-                                                            .px(px(5.0))
-                                                            .py(px(1.0))
-                                                            .rounded(px(4.0))
-                                                            .bg(self.theme.git_branch_bg)
-                                                            .text_color(self.theme.git_branch_fg)
-                                                            .text_size(px(10.0))
-                                                            .flex_shrink_0()
-                                                            .child(br),
-                                                    )
-                                                })
                                             }),
                                     )
                                     .child(
@@ -560,6 +582,35 @@ impl AppShell {
                                                     )
                                                     .child("+"),
                                             )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "archive-proj-{}",
+                                                        project_id
+                                                    )))
+                                                    .h(px(20.0))
+                                                    .px(px(5.0))
+                                                    .rounded(px(5.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(10.0))
+                                                    .text_color(self.theme.text_muted)
+                                                    .hover(|s| {
+                                                        s.bg(self.theme.sidebar_bg)
+                                                            .text_color(self.theme.text_primary)
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |shell, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            shell.request_archive_project(
+                                                                project_id, window, cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child("隐藏"),
+                                            )
                                             .when(can_delete_project, |el| {
                                                 el.child(
                                                     div()
@@ -595,18 +646,63 @@ impl AppShell {
                                             }),
                                     ),
                             )
-                            .when_some(short_path, |el, sp| {
-                                el.child(
-                                    div()
-                                        .pl(px(18.0))
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .text_size(px(10.5))
-                                        .text_color(self.theme.text_muted)
-                                        .child(sp),
-                                )
-                            })
+                            .child(
+                                div()
+                                    .pl(px(18.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .min_w(px(0.0))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .px(px(5.0))
+                                            .rounded(px(3.0))
+                                            .bg(ai_state_bg)
+                                            .text_size(px(9.5))
+                                            .text_color(ai_state_fg)
+                                            .child(
+                                                div()
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded(px(99.0))
+                                                    .bg(ai_state_fg),
+                                            )
+                                            .child(ai_state_label),
+                                    )
+                                    .when_some(branch.clone(), |el, br| {
+                                        el.child(
+                                            div()
+                                                .px(px(4.0))
+                                                .rounded(px(3.0))
+                                                .flex_shrink_0()
+                                                .max_w(px(110.0))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .bg(self.theme.git_branch_bg)
+                                                .text_color(self.theme.git_branch_fg)
+                                                .text_size(px(9.0))
+                                                .child(format!("⎇ {}", br)),
+                                        )
+                                    })
+                                    .when_some(short_path.clone(), |el, sp| {
+                                        el.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(px(10.5))
+                                                .text_color(self.theme.text_muted)
+                                                .child(sp),
+                                        )
+                                    }),
+                            ),
                     )
                     .when(!collapsed, |el| {
                         el.child(
@@ -690,6 +786,70 @@ impl AppShell {
                             })),
                     ),
             )
+            .child({
+                let archived_count = self.data.archived_project_count();
+                let any_archived_ai = self
+                    .data
+                    .projects
+                    .iter()
+                    .filter(|p| p.archived)
+                    .any(|p| self.project_ai_state(p.id).1 > 0);
+                div().when(archived_count > 0, |el| {
+                    el.px(px(10.0))
+                        .py(px(6.0))
+                        .border_t_1()
+                        .border_color(self.theme.border)
+                        .child(
+                            div()
+                                .id("open-archived-projects-btn")
+                                .w_full()
+                                .px(px(8.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .bg(self.theme.project_row_bg)
+                                .hover(|s| s.bg(self.theme.project_row_hover))
+                                .cursor(CursorStyle::PointingHand)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|shell, _, _, cx| {
+                                        cx.stop_propagation();
+                                        shell.archived_projects_modal = true;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .when(any_archived_ai, |row| {
+                                            row.child(
+                                                div()
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded(px(99.0))
+                                                    .bg(self.theme.status_running),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(self.theme.text_secondary)
+                                                .child(format!("已隐藏项目 ({})", archived_count)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(self.theme.accent)
+                                        .child("管理 / 恢复"),
+                                ),
+                        )
+                })
+            })
             .child(
                 div()
                     .px(px(10.0))
@@ -969,6 +1129,528 @@ impl AppShell {
                                         .text_size(px(12.0))
                                         .text_color(self.theme.text_muted)
                                         .child("暂无历史对话"),
+                                )
+                            })
+                            .children(rows),
+                    ),
+            )
+    }
+}
+
+impl AppShell {
+    /// Compact list of images pasted / dropped into this session's terminals.
+    /// Clicking a row opens the image in the right-side preview pane.
+    fn render_session_images(
+        &self,
+        session_id: SessionId,
+        images: Vec<(TerminalId, PathBuf)>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let rows: Vec<_> = images
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (tid, path))| {
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("image")
+                    .to_string();
+                let path_open = path.clone();
+                let path_remove = path.clone();
+                div()
+                    .id(SharedString::from(format!("sess-img-{}-{}", session_id, idx)))
+                    .w_full()
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(|s| s.bg(self.theme.project_row_hover))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |shell, _, window, cx| {
+                            cx.stop_propagation();
+                            if shell.data.active_session_id != Some(session_id) {
+                                shell.select_session(session_id, window, cx);
+                            }
+                            shell.open_file_in_preview_pane(
+                                FileLinkTarget {
+                                    path: path_open.clone(),
+                                    line_start: None,
+                                    line_end: None,
+                                },
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(10.5))
+                            .text_color(self.theme.text_secondary)
+                            .child(format!("[Image #{}] {}", idx + 1, name)),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("sess-img-x-{}-{}", session_id, idx)))
+                            .px(px(3.0))
+                            .rounded(px(3.0))
+                            .flex_shrink_0()
+                            .text_size(px(10.5))
+                            .text_color(self.theme.text_muted)
+                            .hover(|s| s.text_color(self.theme.danger))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |shell, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(view) = shell.terminals.get(&tid).cloned() {
+                                        view.update(cx, |v, cx| {
+                                            v.remove_pasted_image(&path_remove, cx)
+                                        });
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child("×"),
+                    )
+            })
+            .collect();
+
+        div()
+            .mt(px(5.0))
+            .ml(px(12.0))
+            .flex()
+            .flex_col()
+            .gap(px(1.0))
+            .children(rows)
+    }
+
+    /// Confirmation modal when hiding/archiving a project that still has running AI conversations.
+    pub(crate) fn render_archive_confirm_modal(
+        &self,
+        project_id: ProjectId,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let project_name = self
+            .data
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "该项目".to_string());
+        let ai_names = self.project_ai_process_names(project_id);
+        let ai_count = ai_names.len();
+        let detail = if ai_names.is_empty() {
+            "该项目当前有运行中的 AI 对话，隐藏时是否关闭所有 AI 对话与终端进程？".to_string()
+        } else {
+            format!(
+                "该项目当前有 {} 个 AI 对话（{}）。隐藏项目时，是否全部关闭并释放对应终端进程？（项目与会话记录会保留，随时可恢复）",
+                ai_count,
+                ai_names.join("、")
+            )
+        };
+
+        div()
+            .id("archive-confirm-overlay")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(rgba(0x000000, 0.56))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|shell, _, _, cx| {
+                    shell.pending_archive_project = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("archive-confirm-card")
+                    .w(px(460.0))
+                    .p(px(18.0))
+                    .rounded(px(10.0))
+                    .bg(self.theme.sidebar_bg)
+                    .border_1()
+                    .border_color(self.theme.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(self.theme.text_primary)
+                            .child(format!("隐藏项目「{}」", project_name)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .line_height(px(18.0))
+                            .text_color(self.theme.text_secondary)
+                            .child(detail),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .pt(px(4.0))
+                            .child(
+                                div()
+                                    .id("archive-confirm-cancel")
+                                    .px(px(12.0))
+                                    .py(px(7.0))
+                                    .rounded(px(6.0))
+                                    .bg(self.theme.project_row_bg)
+                                    .hover(|s| s.bg(self.theme.project_row_hover))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .text_size(px(12.0))
+                                    .text_color(self.theme.text_secondary)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|shell, _, _, cx| {
+                                            cx.stop_propagation();
+                                            shell.pending_archive_project = None;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("取消"),
+                            )
+                            .child(
+                                div()
+                                    .id("archive-confirm-keep")
+                                    .px(px(12.0))
+                                    .py(px(7.0))
+                                    .rounded(px(6.0))
+                                    .bg(self.theme.project_row_bg)
+                                    .border_1()
+                                    .border_color(self.theme.border)
+                                    .hover(|s| s.bg(self.theme.project_row_hover))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .text_size(px(12.0))
+                                    .text_color(self.theme.text_primary)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |shell, _, window, cx| {
+                                            cx.stop_propagation();
+                                            shell.confirm_archive_project(
+                                                project_id, false, window, cx,
+                                            );
+                                        }),
+                                    )
+                                    .child("保留后台运行并隐藏"),
+                            )
+                            .child(
+                                div()
+                                    .id("archive-confirm-close-all")
+                                    .px(px(12.0))
+                                    .py(px(7.0))
+                                    .rounded(px(6.0))
+                                    .bg(self.theme.danger)
+                                    .hover(|s| s.opacity(0.9))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0x0b0e14))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |shell, _, window, cx| {
+                                            cx.stop_propagation();
+                                            shell.confirm_archive_project(
+                                                project_id, true, window, cx,
+                                            );
+                                        }),
+                                    )
+                                    .child("关闭全部 AI 并隐藏"),
+                            ),
+                    ),
+            )
+    }
+
+    /// Centered modal listing all archived/hidden projects with 1-click restore.
+    pub(crate) fn render_archived_projects_modal(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let rows: Vec<_> = self
+            .data
+            .projects
+            .iter()
+            .filter(|p| p.archived)
+            .map(|p| {
+                let pid = p.id;
+                let name = p.name.clone();
+                let short_path = p.root_path.as_deref().map(short_display_path);
+                let (ai_state, ai_count, ai_sample) = self.project_ai_state(pid);
+                let ai_label = match (ai_state, ai_sample) {
+                    (ProjectAiState::NoAi, _) => None,
+                    (_, Some(proc_name)) if ai_count > 1 => {
+                        Some(format!("{} · {} 等 {} 个", ai_state.label(), proc_name, ai_count))
+                    }
+                    (_, Some(proc_name)) => Some(format!("{} · {}", ai_state.label(), proc_name)),
+                    (_, None) => Some(ai_state.label().to_string()),
+                };
+                let ai_fg = match ai_state {
+                    ProjectAiState::Attention => self.theme.status_attention,
+                    ProjectAiState::Running => self.theme.status_running,
+                    ProjectAiState::Idle => rgb(0x7aa2f7),
+                    ProjectAiState::NoAi => self.theme.text_muted,
+                };
+                let can_delete = self.data.projects.len() > 1;
+
+                div()
+                    .id(SharedString::from(format!("archived-item-{}", pid)))
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(9.0))
+                    .rounded(px(7.0))
+                    .bg(self.theme.project_row_bg)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(self.theme.text_primary)
+                                            .child(name),
+                                    )
+                                    .when_some(ai_label, |el, lbl| {
+                                        el.child(
+                                            div()
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded(px(3.0))
+                                                .bg(self.theme.sidebar_bg)
+                                                .text_size(px(10.0))
+                                                .text_color(ai_fg)
+                                                .child(lbl),
+                                        )
+                                    }),
+                            )
+                            .when_some(short_path, |el, sp| {
+                                el.child(
+                                    div()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(10.5))
+                                        .text_color(self.theme.text_muted)
+                                        .child(sp),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_shrink_0()
+                            .when(ai_count > 0, |el| {
+                                el.child(
+                                    div()
+                                        .id(SharedString::from(format!("archived-kill-ai-{}", pid)))
+                                        .px(px(8.0))
+                                        .py(px(5.0))
+                                        .rounded(px(5.0))
+                                        .bg(self.theme.sidebar_bg)
+                                        .hover(|s| s.text_color(self.theme.danger))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .text_size(px(11.0))
+                                        .text_color(self.theme.text_muted)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |shell, _, _, cx| {
+                                                cx.stop_propagation();
+                                                shell.close_project_terminals(pid);
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("关闭 AI"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("archived-restore-{}", pid)))
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(5.0))
+                                    .bg(self.theme.accent)
+                                    .hover(|s| s.opacity(0.9))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0x0b0e14))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |shell, _, window, cx| {
+                                            cx.stop_propagation();
+                                            shell.restore_archived_project(pid, window, cx);
+                                        }),
+                                    )
+                                    .child("恢复"),
+                            )
+                            .when(can_delete, |el| {
+                                el.child(
+                                    div()
+                                        .id(SharedString::from(format!("archived-del-{}", pid)))
+                                        .w(px(22.0))
+                                        .h(px(22.0))
+                                        .rounded(px(5.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor(CursorStyle::PointingHand)
+                                        .text_size(px(12.0))
+                                        .text_color(self.theme.text_muted)
+                                        .hover(|s| {
+                                            s.bg(self.theme.sidebar_bg)
+                                                .text_color(self.theme.danger)
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |shell, _, window, cx| {
+                                                cx.stop_propagation();
+                                                shell.remove_project(pid, window, cx);
+                                                if shell.data.archived_project_count() == 0 {
+                                                    shell.archived_projects_modal = false;
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        )
+                                        .child("×"),
+                                )
+                            }),
+                    )
+            })
+            .collect();
+
+        div()
+            .id("archived-modal-overlay")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(rgba(0x000000, 0.56))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|shell, _, _, cx| {
+                    shell.archived_projects_modal = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("archived-modal-card")
+                    .w(px(500.0))
+                    .max_h(px(520.0))
+                    .p(px(16.0))
+                    .rounded(px(10.0))
+                    .bg(self.theme.sidebar_bg)
+                    .border_1()
+                    .border_color(self.theme.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(self.theme.text_primary)
+                                    .child(format!(
+                                        "已隐藏项目 ({})",
+                                        self.data.archived_project_count()
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("archived-modal-close")
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .rounded(px(5.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor(CursorStyle::PointingHand)
+                                    .text_size(px(14.0))
+                                    .text_color(self.theme.text_muted)
+                                    .hover(|s| {
+                                        s.bg(self.theme.project_row_hover)
+                                            .text_color(self.theme.text_primary)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|shell, _, _, cx| {
+                                            cx.stop_propagation();
+                                            shell.archived_projects_modal = false;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("×"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(self.theme.text_muted)
+                            .child("点击「恢复」可将项目重新显示回左侧列表，会话与布局结构均完整保留。"),
+                    )
+                    .child(
+                        div()
+                            .id("archived-modal-list")
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .when(rows.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .py(px(20.0))
+                                        .text_size(px(12.0))
+                                        .text_color(self.theme.text_muted)
+                                        .child("暂无已隐藏项目"),
                                 )
                             })
                             .children(rows),

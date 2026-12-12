@@ -298,6 +298,12 @@ impl TerminalBackend {
     }
 
     /// Inspect live status and optional active foreground process name.
+    /// True when the PTY produced output within the last ~1.8s (AI CLIs stream / animate while working).
+    pub fn is_recently_active(&self) -> bool {
+        let last_ms = self.shared.last_output_ms.load(Ordering::Relaxed);
+        last_ms > 0 && now_ms().saturating_sub(last_ms) < 1800
+    }
+
     pub fn inspect_status(&self) -> (TerminalStatus, Option<String>) {
         if self.shared.exited.load(Ordering::Relaxed) {
             return (TerminalStatus::Exited, None);

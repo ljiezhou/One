@@ -42,6 +42,7 @@ pub(crate) enum DragState {
 pub(crate) struct RuntimeTerminalMeta {
     pub status: TerminalStatus,
     pub fg_process: Option<String>,
+    pub recent_output: bool,
 }
 
 impl Default for RuntimeTerminalMeta {
@@ -49,8 +50,40 @@ impl Default for RuntimeTerminalMeta {
         Self {
             status: TerminalStatus::Idle,
             fg_process: None,
+            recent_output: false,
         }
     }
+}
+
+/// Project-level AI activity summary shown in the sidebar header (visible even when collapsed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProjectAiState {
+    /// An AI CLI rang the bell / needs attention.
+    Attention,
+    /// An AI CLI is actively streaming output (thinking / running tools).
+    Running,
+    /// An AI CLI is open but waiting for input.
+    Idle,
+    /// No AI CLI running in any of the project's terminals.
+    NoAi,
+}
+
+impl ProjectAiState {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ProjectAiState::Attention => "待处理",
+            ProjectAiState::Running => "运行中",
+            ProjectAiState::Idle => "空闲",
+            ProjectAiState::NoAi => "无 AI 对话",
+        }
+    }
+}
+
+pub(crate) fn is_ai_process(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    ["agy", "codex", "claude", "gemini", "aider", "cursor-agent", "opencode", "qwen"]
+        .iter()
+        .any(|k| n.contains(k))
 }
 
 pub struct AppShell {
@@ -74,6 +107,8 @@ pub struct AppShell {
     pub(crate) pending_link: Option<String>,
     pub(crate) ai_summaries: HashMap<ProjectId, ProjectAiSummary>,
     pub(crate) history_modal: Option<ProjectId>,
+    pub(crate) pending_archive_project: Option<ProjectId>,
+    pub(crate) archived_projects_modal: bool,
     focus_handle: FocusHandle,
 }
 
@@ -130,6 +165,8 @@ impl AppShell {
             pending_link: None,
             ai_summaries: HashMap::new(),
             history_modal: None,
+            pending_archive_project: None,
+            archived_projects_modal: false,
             focus_handle,
         };
 
@@ -204,18 +241,22 @@ impl AppShell {
                         let Some(view) = shell.terminals.get(&id).cloned() else {
                             continue;
                         };
-                        let (status, fg_process, osc_title, cwd) = {
+                        let (status, fg_process, osc_title, cwd, recent) = {
                             let v = view.read(cx);
                             let (st, fg) = v.inspect_status();
                             let title = v.latest_title();
                             let cwd = v.current_cwd();
-                            (st, fg, title, cwd)
+                            (st, fg, title, cwd, v.is_recently_active())
                         };
 
                         let prev = shell.terminal_meta.entry(id).or_default();
-                        if prev.status != status || prev.fg_process != fg_process {
+                        if prev.status != status
+                            || prev.fg_process != fg_process
+                            || prev.recent_output != recent
+                        {
                             prev.status = status;
                             prev.fg_process = fg_process.clone();
+                            prev.recent_output = recent;
                             ui_changed = true;
                         }
 
@@ -421,6 +462,9 @@ impl AppShell {
                 }
                 TerminalViewEvent::LinkRightClicked { url } => {
                     shell.on_terminal_link_right_clicked(url.clone(), cx);
+                }
+                TerminalViewEvent::PastedImagesChanged => {
+                    cx.notify();
                 }
             }
         });
@@ -1191,6 +1235,97 @@ impl AppShell {
         cx.notify();
     }
 
+    pub(crate) fn request_archive_project(
+        &mut self,
+        project_id: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (_, ai_count, _) = self.project_ai_state(project_id);
+        if ai_count > 0 {
+            self.pending_archive_project = Some(project_id);
+            cx.notify();
+        } else {
+            self.confirm_archive_project(project_id, false, window, cx);
+        }
+    }
+
+    pub(crate) fn close_project_terminals(&mut self, project_id: ProjectId) {
+        let tids: Vec<TerminalId> = self
+            .data
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| {
+                p.sessions
+                    .iter()
+                    .flat_map(|s| s.all_terminal_ids())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for tid in tids {
+            self.terminals.remove(&tid);
+            self.browsers.remove(&tid);
+            self.previews.remove(&tid);
+            self.terminal_subs.remove(&tid);
+            self.terminal_meta.remove(&tid);
+        }
+    }
+
+    pub(crate) fn confirm_archive_project(
+        &mut self,
+        project_id: ProjectId,
+        close_all_terminals: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_archive_project = None;
+        if close_all_terminals {
+            self.close_project_terminals(project_id);
+        }
+        self.data.set_project_archived(project_id, true);
+        self.ensure_active_session_terminals(window, cx);
+        self.focus_active_terminal(window, cx);
+        self.mark_dirty();
+        cx.notify();
+    }
+
+    pub(crate) fn restore_archived_project(
+        &mut self,
+        project_id: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.data.set_project_archived(project_id, false);
+        if self.data.archived_project_count() == 0 {
+            self.archived_projects_modal = false;
+        }
+        self.ensure_active_session_terminals(window, cx);
+        self.focus_active_terminal(window, cx);
+        self.mark_dirty();
+        cx.notify();
+    }
+
+    pub(crate) fn project_ai_process_names(&self, project_id: ProjectId) -> Vec<String> {
+        let Some(project) = self.data.projects.iter().find(|p| p.id == project_id) else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        for session in &project.sessions {
+            for tid in session.all_terminal_ids() {
+                if let Some(name) = self
+                    .terminal_meta
+                    .get(&tid)
+                    .and_then(|m| m.fg_process.as_deref())
+                    .filter(|n| is_ai_process(n))
+                {
+                    names.push(name.to_string());
+                }
+            }
+        }
+        names
+    }
+
     // --- Pane & Tab Operations ---
 
     fn current_cwd_for_pane(&self, pane_id: PaneId, cx: &App) -> PathBuf {
@@ -1436,6 +1571,46 @@ impl AppShell {
         cx.notify();
     }
 
+    pub(crate) fn project_ai_state(&self, project_id: ProjectId) -> (ProjectAiState, usize, Option<String>) {
+        let Some(project) = self.data.projects.iter().find(|p| p.id == project_id) else {
+            return (ProjectAiState::NoAi, 0, None);
+        };
+        let mut ai_count = 0usize;
+        let mut any_running = false;
+        let mut any_attention = false;
+        let mut sample: Option<String> = None;
+        for session in &project.sessions {
+            for tid in session.all_terminal_ids() {
+                let Some(meta) = self.terminal_meta.get(&tid) else {
+                    continue;
+                };
+                let Some(name) = meta.fg_process.as_deref().filter(|n| is_ai_process(n)) else {
+                    continue;
+                };
+                ai_count += 1;
+                if sample.is_none() {
+                    sample = Some(name.to_string());
+                }
+                if meta.status == TerminalStatus::Attention {
+                    any_attention = true;
+                }
+                if meta.recent_output {
+                    any_running = true;
+                }
+            }
+        }
+        let state = if ai_count == 0 {
+            ProjectAiState::NoAi
+        } else if any_attention {
+            ProjectAiState::Attention
+        } else if any_running {
+            ProjectAiState::Running
+        } else {
+            ProjectAiState::Idle
+        };
+        (state, ai_count, sample)
+    }
+
     pub(crate) fn session_status(&self, session_id: SessionId) -> (TerminalStatus, Option<String>) {
         let Some((_, session)) = self.data.find_session(session_id) else {
             return (TerminalStatus::Idle, None);
@@ -1549,9 +1724,16 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
-        if ks.key == "escape" && (self.pending_link.is_some() || self.history_modal.is_some()) {
+        if ks.key == "escape"
+            && (self.pending_link.is_some()
+                || self.history_modal.is_some()
+                || self.pending_archive_project.is_some()
+                || self.archived_projects_modal)
+        {
             self.pending_link = None;
             self.history_modal = None;
+            self.pending_archive_project = None;
+            self.archived_projects_modal = false;
             cx.notify();
             cx.stop_propagation();
             return;
@@ -2294,7 +2476,9 @@ impl Render for AppShell {
         let visible_ids = self.visible_terminal_ids();
         let hide_all_webviews = cx.has_active_drag()
             || self.pending_link.is_some()
-            || self.history_modal.is_some();
+            || self.history_modal.is_some()
+            || self.pending_archive_project.is_some()
+            || self.archived_projects_modal;
         for (bid, bview) in &self.browsers {
             let suppressed = hide_all_webviews || !visible_ids.contains(bid);
             bview.update(cx, |b, _| b.set_suppressed(suppressed));
@@ -2368,6 +2552,12 @@ impl Render for AppShell {
             })
             .when_some(self.history_modal, |el, pid| {
                 el.child(self.render_history_modal(pid, cx))
+            })
+            .when_some(self.pending_archive_project, |el, pid| {
+                el.child(self.render_archive_confirm_modal(pid, cx))
+            })
+            .when(self.archived_projects_modal, |el| {
+                el.child(self.render_archived_projects_modal(cx))
             })
     }
 }
