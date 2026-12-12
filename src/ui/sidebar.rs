@@ -155,7 +155,7 @@ impl AppShell {
                                 .bg(if is_active {
                                     self.theme.session_row_active
                                 } else {
-                                    self.theme.sidebar_bg
+                                    self.theme.session_row_bg
                                 })
                                 .hover(|s| {
                                     if is_active {
@@ -168,7 +168,7 @@ impl AppShell {
                                 .border_color(if is_active {
                                     self.theme.border_focused
                                 } else {
-                                    self.theme.sidebar_bg
+                                    self.theme.border
                                 })
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -344,7 +344,7 @@ impl AppShell {
                         .collect()
                 };
 
-                // Project Group Container (supports drag-and-drop reordering, never auto-sorts)
+                // Project Group Container (outer card wrapping both header and sessions; supports drag-and-drop reordering)
                 div()
                     .id(SharedString::from(format!("project-group-{}", project_id)))
                     .w_full()
@@ -363,6 +363,16 @@ impl AppShell {
                         shell.reorder_project(dragged.id, project_idx, cx);
                     }))
                     .child(
+                        div()
+                            .w_full()
+                            .p(px(5.0))
+                            .rounded(px(10.0))
+                            .bg(self.theme.project_group_bg)
+                            .border_1()
+                            .border_color(self.theme.border)
+                            .flex()
+                            .flex_col()
+                            .child(
                         // Project Header Row (draggable!)
                         div()
                             .id(SharedString::from(format!("project-hdr-{}", project_id)))
@@ -401,51 +411,113 @@ impl AppShell {
                                 }
                             }))
                             .child(
+                                // Row 1: Dedicated full-width project title (never compressed by action buttons)
                                 div()
                                     .flex()
                                     .items_center()
-                                    .justify_between()
                                     .gap(px(6.0))
+                                    .w_full()
+                                    .min_w(px(0.0))
                                     .child(
                                         div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
+                                            .w(px(12.0))
+                                            .flex_shrink_0()
+                                            .text_size(px(11.0))
+                                            .text_color(self.theme.text_muted)
+                                            .child(if collapsed { "▸" } else { "▾" }),
+                                    )
+                                    .child(if is_renaming_project {
+                                        div()
                                             .flex_1()
                                             .min_w(px(0.0))
+                                            .when_some(
+                                                self.rename_input.clone(),
+                                                |el, inp| el.child(inp),
+                                            )
+                                    } else {
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .whitespace_normal()
+                                            .text_size(px(16.5))
+                                            .line_height(px(21.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(self.theme.text_primary)
+                                            .child(project_name)
+                                    }),
+                            )
+                            .child(
+                                // Row 2: AI status pill + small branch tag + short path
+                                div()
+                                    .pl(px(18.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .min_w(px(0.0))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .px(px(5.0))
+                                            .rounded(px(3.0))
+                                            .bg(ai_state_bg)
+                                            .text_size(px(9.5))
+                                            .text_color(ai_state_fg)
                                             .child(
                                                 div()
-                                                    .w(px(12.0))
-                                                    .text_size(px(11.0))
-                                                    .text_color(self.theme.text_muted)
-                                                    .child(if collapsed { "▸" } else { "▾" }),
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded(px(99.0))
+                                                    .bg(ai_state_fg),
                                             )
-                                            .child(if is_renaming_project {
-                                                div()
-                                                    .flex_1()
-                                                    .min_w(px(0.0))
-                                                    .when_some(
-                                                        self.rename_input.clone(),
-                                                        |el, inp| el.child(inp),
-                                                    )
-                                            } else {
-                                                div()
-                                                    .flex_1()
-                                                    .min_w(px(0.0))
-                                                    .whitespace_normal()
-                                                    .text_size(px(16.5))
-                                                    .line_height(px(21.0))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(self.theme.text_primary)
-                                                    .child(project_name)
-                                            }),
+                                            .child(ai_state_label),
                                     )
+                                    .when_some(branch.clone(), |el, br| {
+                                        el.child(
+                                            div()
+                                                .px(px(4.0))
+                                                .rounded(px(3.0))
+                                                .flex_shrink_0()
+                                                .max_w(px(110.0))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .bg(self.theme.git_branch_bg)
+                                                .text_color(self.theme.git_branch_fg)
+                                                .text_size(px(9.0))
+                                                .child(format!("⎇ {}", br)),
+                                        )
+                                    })
+                                    .when_some(short_path.clone(), |el, sp| {
+                                        el.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(px(10.5))
+                                                .text_color(self.theme.text_muted)
+                                                .child(sp),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                // Row 3: Compact action bar (never competes with project title width)
+                                div()
+                                    .pl(px(18.0))
+                                    .pt(px(2.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(4.0))
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(2.0))
-                                            .flex_shrink_0()
+                                            .gap(px(4.0))
                                             .when(collapsed, |el| {
                                                 el.child(
                                                     div()
@@ -455,7 +527,7 @@ impl AppShell {
                                                         .bg(self.theme.sidebar_bg)
                                                         .text_size(px(10.0))
                                                         .text_color(self.theme.text_muted)
-                                                        .child(format!("{}", session_count)),
+                                                        .child(format!("{} 会话", session_count)),
                                                 )
                                             })
                                             .when(history_total > 0, |el| {
@@ -467,7 +539,6 @@ impl AppShell {
                                                         )))
                                                         .h(px(20.0))
                                                         .px(px(6.0))
-                                                        .mr(px(2.0))
                                                         .rounded(px(5.0))
                                                         .flex()
                                                         .items_center()
@@ -483,12 +554,21 @@ impl AppShell {
                                                             MouseButton::Left,
                                                             cx.listener(move |shell, _, _, cx| {
                                                                 cx.stop_propagation();
-                                                                shell.open_history_modal(project_id, cx);
+                                                                shell.open_history_modal(
+                                                                    project_id, cx,
+                                                                );
                                                             }),
                                                         )
                                                         .child(format!("历史 {}", history_total)),
                                                 )
-                                            })
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(2.0))
+                                            .flex_shrink_0()
                                             .child(
                                                 div()
                                                     .id(SharedString::from(format!(
@@ -645,79 +725,20 @@ impl AppShell {
                                                 )
                                             }),
                                     ),
-                            )
-                            .child(
-                                div()
-                                    .pl(px(18.0))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .min_w(px(0.0))
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(4.0))
-                                            .px(px(5.0))
-                                            .rounded(px(3.0))
-                                            .bg(ai_state_bg)
-                                            .text_size(px(9.5))
-                                            .text_color(ai_state_fg)
-                                            .child(
-                                                div()
-                                                    .w(px(6.0))
-                                                    .h(px(6.0))
-                                                    .rounded(px(99.0))
-                                                    .bg(ai_state_fg),
-                                            )
-                                            .child(ai_state_label),
-                                    )
-                                    .when_some(branch.clone(), |el, br| {
-                                        el.child(
-                                            div()
-                                                .px(px(4.0))
-                                                .rounded(px(3.0))
-                                                .flex_shrink_0()
-                                                .max_w(px(110.0))
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_ellipsis()
-                                                .bg(self.theme.git_branch_bg)
-                                                .text_color(self.theme.git_branch_fg)
-                                                .text_size(px(9.0))
-                                                .child(format!("⎇ {}", br)),
-                                        )
-                                    })
-                                    .when_some(short_path.clone(), |el, sp| {
-                                        el.child(
-                                            div()
-                                                .flex_1()
-                                                .min_w(px(0.0))
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_ellipsis()
-                                                .text_size(px(10.5))
-                                                .text_color(self.theme.text_muted)
-                                                .child(sp),
-                                        )
-                                    }),
                             ),
                     )
                     .when(!collapsed, |el| {
                         el.child(
                             div()
-                                .mt(px(4.0))
-                                .ml(px(10.0))
-                                .pl(px(8.0))
-                                .border_l_1()
-                                .border_color(self.theme.border)
+                                .mt(px(5.0))
+                                .pl(px(4.0))
                                 .flex()
                                 .flex_col()
-                                .gap(px(3.0))
+                                .gap(px(4.0))
                                 .children(session_items),
                         )
                     })
+                    )
             })
             .collect();
 
