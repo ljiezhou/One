@@ -15,7 +15,7 @@ use gpui::{
     InteractiveElement, IntoElement, KeyDownEvent, Keystroke, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent,
     SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, div, fill,
-    outline, point, prelude::*, px, relative, size,
+    img, outline, point, prelude::*, px, relative, size, ObjectFit,
 };
 
 use crate::model::{TerminalId, TerminalStatus};
@@ -82,6 +82,7 @@ pub struct TerminalView {
     hovered_link: Option<HoveredLink>,
     marked_text: Option<String>,
     cursor_screen_bounds: Bounds<Pixels>,
+    pasted_images: Vec<PathBuf>,
 }
 
 impl EventEmitter<TerminalViewEvent> for TerminalView {}
@@ -133,6 +134,7 @@ impl TerminalView {
             hovered_link: None,
             marked_text: None,
             cursor_screen_bounds: Bounds::default(),
+            pasted_images: Vec::new(),
         })
     }
 
@@ -171,10 +173,23 @@ impl TerminalView {
         self.backend.write_bytes(bytes);
     }
 
-    pub fn paste_clipboard_item(&self, item: &ClipboardItem) {
+    fn track_pasted_images(&mut self, paths: &[PathBuf]) {
+        for p in paths {
+            if file_link::is_image_path(p) && !self.pasted_images.contains(p) {
+                self.pasted_images.push(p.clone());
+            }
+        }
+        if self.pasted_images.len() > 8 {
+            let overflow = self.pasted_images.len() - 8;
+            self.pasted_images.drain(0..overflow);
+        }
+    }
+
+    pub fn paste_clipboard_item(&mut self, item: &ClipboardItem) {
         // 1. Finder-copied files/images (ExternalPaths) take priority over fallback filename string
         for entry in item.entries() {
             if let ClipboardEntry::ExternalPaths(ext) = entry {
+                self.track_pasted_images(ext.paths());
                 let formatted = format_paths_for_paste(ext.paths());
                 if !formatted.is_empty() {
                     self.paste_text(&formatted);
@@ -195,6 +210,7 @@ impl TerminalView {
         for entry in item.entries() {
             if let ClipboardEntry::Image(img) = entry {
                 if let Some(saved_path) = save_clipboard_image_to_temp(img.format, &img.bytes) {
+                    self.track_pasted_images(std::slice::from_ref(&saved_path));
                     let formatted = format_paths_for_paste(&[saved_path]);
                     self.paste_text(&formatted);
                     return;
@@ -652,6 +668,15 @@ impl TerminalView {
             return;
         }
 
+        // Submitting the prompt (Enter without Shift) or Ctrl+C clears pending pasted-image thumbnails
+        if !self.pasted_images.is_empty()
+            && ((ks.key == "enter" && !ks.modifiers.shift)
+                || (ks.key == "c" && ks.modifiers.control))
+        {
+            self.pasted_images.clear();
+            cx.notify();
+        }
+
         let mode = *self.backend.term.lock().mode();
         if let Some(bytes) = encode_non_printable_or_modified_key(ks, mode) {
             // Scroll back to bottom when typing
@@ -888,15 +913,126 @@ impl Render for TerminalView {
             .on_scroll(cx.listener(Self::handle_scroll_wheel))
             .on_drop(cx.listener(|view, ext: &ExternalPaths, window, cx| {
                 window.focus(&view.focus_handle, cx);
+                view.track_pasted_images(ext.paths());
+                cx.notify();
                 let formatted = format_paths_for_paste(ext.paths());
                 if !formatted.is_empty() {
                     view.paste_text(&formatted);
                 }
             }))
+            .relative()
             .child(TerminalCanvas {
                 entity,
                 focus_handle,
             })
+            .when(!self.pasted_images.is_empty(), |el| {
+                el.child(self.render_pasted_images(cx))
+            })
+    }
+}
+
+impl TerminalView {
+    /// Codex-style floating thumbnail strip shown just above the prompt cursor for pasted images.
+    fn render_pasted_images(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let thumb_w = 104.0_f32;
+        let thumb_h = 68.0_f32;
+        let strip_h = thumb_h + 22.0;
+        let line_h = f32::from(self.last_metrics.line_height);
+        let rel_cursor_y = f32::from(self.cursor_screen_bounds.origin.y - self.last_bounds.origin.y);
+        let pane_h = f32::from(self.last_bounds.size.height);
+        let top = if rel_cursor_y > strip_h + 8.0 {
+            rel_cursor_y - strip_h - 6.0
+        } else {
+            (rel_cursor_y + line_h + 6.0).min((pane_h - strip_h - 4.0).max(4.0))
+        };
+
+        let thumbs: Vec<_> = self
+            .pasted_images
+            .iter()
+            .enumerate()
+            .map(|(idx, path)| {
+                let path_for_open = path.to_string_lossy().to_string();
+                let path_for_remove = path.clone();
+                div()
+                    .id(SharedString::from(format!("pasted-img-{}-{}", self.id, idx)))
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(3.0))
+                    .cursor(CursorStyle::PointingHand)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |_, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.emit(TerminalViewEvent::LinkClicked {
+                                url: path_for_open.clone(),
+                                alt_pressed: false,
+                            });
+                        }),
+                    )
+                    .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .w(px(thumb_w))
+                            .h(px(thumb_h))
+                            .rounded(px(6.0))
+                            .overflow_hidden()
+                            .bg(self.theme.app_bg)
+                            .border_1()
+                            .border_color(self.theme.border)
+                            .hover(|s| s.border_color(self.theme.accent))
+                            .child(img(path.clone()).size_full().object_fit(ObjectFit::Cover)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(self.theme.accent)
+                            .child(format!("[Image #{}]", idx + 1)),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("pasted-img-x-{}-{}", self.id, idx)))
+                            .absolute()
+                            .top(px(-6.0))
+                            .right(px(-6.0))
+                            .w(px(16.0))
+                            .h(px(16.0))
+                            .rounded(px(99.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(self.theme.project_row_hover)
+                            .text_size(px(10.0))
+                            .text_color(self.theme.text_primary)
+                            .hover(|s| s.bg(self.theme.danger))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |view, _, _, cx| {
+                                    cx.stop_propagation();
+                                    view.pasted_images.retain(|p| p != &path_for_remove);
+                                    cx.notify();
+                                }),
+                            )
+                            .child("×"),
+                    )
+            })
+            .collect();
+
+        div()
+            .absolute()
+            .left(px(10.0))
+            .top(px(top.max(4.0)))
+            .px(px(8.0))
+            .py(px(6.0))
+            .rounded(px(8.0))
+            .bg(self.theme.pane_header_bg)
+            .border_1()
+            .border_color(self.theme.border)
+            .flex()
+            .items_start()
+            .gap(px(10.0))
+            .children(thumbs)
     }
 }
 
