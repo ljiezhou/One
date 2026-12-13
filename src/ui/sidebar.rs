@@ -1,8 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    ClickEvent, Context, CursorStyle, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, SharedString, Window, div, prelude::*, px,
+    Context, CursorStyle, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, SharedString, Window, div, prelude::*, px,
 };
 
 use crate::model::{ProjectId, SessionId, TerminalId, WorkspaceData};
@@ -173,16 +172,8 @@ impl AppShell {
                                 })
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(move |shell, ev: &MouseDownEvent, window, cx| {
-                                        if ev.click_count == 2 {
-                                            shell.start_rename(
-                                                RenameTarget::Session(sid),
-                                                window,
-                                                cx,
-                                            );
-                                        } else {
-                                            shell.select_session(sid, window, cx);
-                                        }
+                                    cx.listener(move |shell, _, window, cx| {
+                                        shell.select_session(sid, window, cx);
                                     }),
                                 )
                                 .child(
@@ -232,6 +223,26 @@ impl AppShell {
                                                         } else {
                                                             self.theme.text_secondary
                                                         })
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(
+                                                                move |shell,
+                                                                      ev: &MouseDownEvent,
+                                                                      window,
+                                                                      cx| {
+                                                                    if ev.click_count == 2 {
+                                                                        cx.stop_propagation();
+                                                                        shell.start_rename(
+                                                                            RenameTarget::Session(
+                                                                                sid,
+                                                                            ),
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    }
+                                                                },
+                                                            ),
+                                                        )
                                                         .child(session.title.clone())
                                                 }),
                                         )
@@ -400,16 +411,8 @@ impl AppShell {
                                     })
                                 },
                             )
-                            .on_click(cx.listener(move |shell, ev: &ClickEvent, window, cx| {
-                                if ev.click_count() == 2 {
-                                    shell.start_rename(
-                                        RenameTarget::Project(project_id),
-                                        window,
-                                        cx,
-                                    );
-                                } else {
-                                    shell.toggle_project_collapse(project_id, cx);
-                                }
+                            .on_click(cx.listener(move |shell, _, _, cx| {
+                                shell.toggle_project_collapse(project_id, cx);
                             }))
                             .child(
                                 // Row 1: Dedicated full-width project title (never compressed by action buttons)
@@ -444,6 +447,24 @@ impl AppShell {
                                             .line_height(px(21.0))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(self.theme.text_primary)
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(
+                                                    move |shell,
+                                                          ev: &MouseDownEvent,
+                                                          window,
+                                                          cx| {
+                                                        if ev.click_count == 2 {
+                                                            cx.stop_propagation();
+                                                            shell.start_rename(
+                                                                RenameTarget::Project(project_id),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    },
+                                                ),
+                                            )
                                             .child(project_name)
                                     }),
                             )

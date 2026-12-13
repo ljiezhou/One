@@ -2,8 +2,8 @@ use std::ops::Range;
 
 use gpui::{
     App, Bounds, Context, ElementInputHandler, EntityInputHandler, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement, IntoElement, KeyDownEvent, Pixels, Point, SharedString,
-    UTF16Selection, Window, div, prelude::*, px,
+    Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, Pixels, Point,
+    SharedString, UTF16Selection, Window, div, prelude::*, px,
 };
 
 use crate::model::{ProjectId, SessionId};
@@ -213,6 +213,12 @@ impl Render for RenameInput {
             .text_color(self.theme.text_primary)
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_down_out(cx.listener(|_, _, _, cx| {
+                cx.emit(RenameInputEvent::Cancel);
+            }))
             .child(ime_canvas)
             .child(SharedString::from(display))
     }
