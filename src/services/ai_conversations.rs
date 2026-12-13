@@ -61,14 +61,22 @@ struct RawRecord {
     paths: Vec<PathBuf>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScanOutcome {
+    pub summaries: HashMap<uuid::Uuid, ProjectAiSummary>,
+    pub codex_ok: bool,
+    pub agy_cli_ok: bool,
+    pub agy_desktop_ok: bool,
+}
+
 /// Scan local Codex, Antigravity CLI, and Antigravity Desktop SQLite databases (read-only)
 /// and group conversations by matching project root directories.
 pub fn scan_projects_ai_conversations(
     project_roots: &[(uuid::Uuid, PathBuf)],
-) -> HashMap<uuid::Uuid, ProjectAiSummary> {
+) -> ScanOutcome {
     let mut result: HashMap<uuid::Uuid, ProjectAiSummary> = HashMap::new();
     if project_roots.is_empty() {
-        return result;
+        return ScanOutcome::default();
     }
 
     let normalized_projects: Vec<(uuid::Uuid, PathBuf)> = project_roots
@@ -77,9 +85,10 @@ pub fn scan_projects_ai_conversations(
         .collect();
 
     let mut records = Vec::new();
+    let (mut codex_ok, mut agy_cli_ok, mut agy_desktop_ok) = (false, false, false);
     if let Some(home) = dirs::home_dir() {
-        scan_codex(&home, &mut records);
-        scan_antigravity_db(
+        codex_ok = scan_codex(&home, &mut records);
+        agy_cli_ok = scan_antigravity_db(
             &home
                 .join(".gemini")
                 .join("antigravity-cli")
@@ -87,7 +96,7 @@ pub fn scan_projects_ai_conversations(
             AiSource::AgyCli,
             &mut records,
         );
-        scan_antigravity_db(
+        agy_desktop_ok = scan_antigravity_db(
             &home
                 .join(".gemini")
                 .join("antigravity")
@@ -102,7 +111,7 @@ pub fn scan_projects_ai_conversations(
             let matched = rec
                 .paths
                 .iter()
-                .any(|p| p == proj_root || p.starts_with(proj_root));
+                .any(|p| path_matches_project(p, proj_root));
             if !matched {
                 continue;
             }
@@ -125,10 +134,81 @@ pub fn scan_projects_ai_conversations(
         summary
             .items
             .sort_by(|a, b| b.updated_at_secs.cmp(&a.updated_at_secs));
-        summary.items.truncate(30);
+        summary.items.truncate(120);
     }
 
-    result
+    ScanOutcome {
+        summaries: result,
+        codex_ok,
+        agy_cli_ok,
+        agy_desktop_ok,
+    }
+}
+
+/// Merge a fresh scan into the previous summaries without wiping out any source
+/// whose SQLite database was temporarily locked/unavailable during a WAL checkpoint.
+pub fn merge_scan_outcome(
+    prev: &HashMap<uuid::Uuid, ProjectAiSummary>,
+    outcome: ScanOutcome,
+) -> HashMap<uuid::Uuid, ProjectAiSummary> {
+    if outcome.codex_ok && outcome.agy_cli_ok && outcome.agy_desktop_ok {
+        return outcome.summaries;
+    }
+    let mut merged = outcome.summaries;
+    for (pid, old_sum) in prev {
+        let entry = merged.entry(*pid).or_default();
+        if !outcome.codex_ok && old_sum.codex_count > 0 {
+            entry.codex_count = old_sum.codex_count;
+            entry.items.extend(
+                old_sum
+                    .items
+                    .iter()
+                    .filter(|i| i.source == AiSource::Codex)
+                    .cloned(),
+            );
+        }
+        if !outcome.agy_cli_ok && old_sum.agy_cli_count > 0 {
+            entry.agy_cli_count = old_sum.agy_cli_count;
+            entry.items.extend(
+                old_sum
+                    .items
+                    .iter()
+                    .filter(|i| i.source == AiSource::AgyCli)
+                    .cloned(),
+            );
+        }
+        if !outcome.agy_desktop_ok && old_sum.agy_desktop_count > 0 {
+            entry.agy_desktop_count = old_sum.agy_desktop_count;
+            entry.items.extend(
+                old_sum
+                    .items
+                    .iter()
+                    .filter(|i| i.source == AiSource::AgyDesktop)
+                    .cloned(),
+            );
+        }
+        entry
+            .items
+            .sort_by(|a, b| b.updated_at_secs.cmp(&a.updated_at_secs));
+        entry.items.truncate(120);
+    }
+    merged
+}
+
+fn path_matches_project(candidate: &Path, project_root: &Path) -> bool {
+    if candidate == project_root || candidate.starts_with(project_root) {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let c = PathBuf::from(candidate.to_string_lossy().to_lowercase());
+        let r = PathBuf::from(project_root.to_string_lossy().to_lowercase());
+        return c == r || c.starts_with(&r);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
 }
 
 fn open_readonly_sqlite(path: &Path) -> Option<Connection> {
@@ -136,8 +216,27 @@ fn open_readonly_sqlite(path: &Path) -> Option<Connection> {
         return None;
     }
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = Connection::open_with_flags(path, flags).ok()?;
-    let _ = conn.busy_timeout(Duration::from_millis(150));
+    if let Ok(conn) = Connection::open_with_flags(path, flags) {
+        let _ = conn.busy_timeout(Duration::from_millis(800));
+        return Some(conn);
+    }
+    // Fallback for WAL-mode DBs when `-shm` cannot be created/mapped in read-only mode
+    open_immutable_sqlite(path)
+}
+
+fn open_immutable_sqlite(path: &Path) -> Option<Connection> {
+    let encoded = path
+        .to_string_lossy()
+        .replace('%', "%25")
+        .replace('?', "%3F")
+        .replace('#', "%23")
+        .replace(' ', "%20");
+    let uri = format!("file:{}?mode=ro&immutable=1", encoded);
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(uri, flags).ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(500));
     Some(conn)
 }
 
@@ -163,12 +262,12 @@ fn find_latest_codex_state_db(home: &Path) -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
-fn scan_codex(home: &Path, out: &mut Vec<RawRecord>) {
+fn scan_codex(home: &Path, out: &mut Vec<RawRecord>) -> bool {
     let Some(db_path) = find_latest_codex_state_db(home) else {
-        return;
+        return true;
     };
     let Some(conn) = open_readonly_sqlite(&db_path) else {
-        return;
+        return false;
     };
 
     let sql = "SELECT id, COALESCE(NULLIF(name, ''), NULLIF(title, ''), first_user_message, ''), cwd, updated_at
@@ -177,7 +276,7 @@ fn scan_codex(home: &Path, out: &mut Vec<RawRecord>) {
                  AND attached_thread_parent_id IS NULL
                  AND source NOT LIKE '{\"subagent\"%'";
     let Ok(mut stmt) = conn.prepare(sql) else {
-        return;
+        return false;
     };
     let Ok(rows) = stmt.query_map([], |row| {
         let id: String = row.get(0)?;
@@ -186,7 +285,7 @@ fn scan_codex(home: &Path, out: &mut Vec<RawRecord>) {
         let updated_at: i64 = row.get(3)?;
         Ok((id, title, cwd, updated_at))
     }) else {
-        return;
+        return false;
     };
 
     for row in rows.flatten() {
@@ -204,11 +303,27 @@ fn scan_codex(home: &Path, out: &mut Vec<RawRecord>) {
             paths: vec![path],
         });
     }
+    true
 }
 
-fn scan_antigravity_db(db_path: &Path, source: AiSource, out: &mut Vec<RawRecord>) {
-    let Some(conn) = open_readonly_sqlite(db_path) else {
-        return;
+fn scan_antigravity_db(db_path: &Path, source: AiSource, out: &mut Vec<RawRecord>) -> bool {
+    if !db_path.is_file() {
+        return true;
+    }
+    if query_antigravity_conn(open_readonly_sqlite(db_path), source, out) {
+        return true;
+    }
+    // Retry once in immutable read-only mode if WAL `-shm` was busy/unreadable
+    query_antigravity_conn(open_immutable_sqlite(db_path), source, out)
+}
+
+fn query_antigravity_conn(
+    conn: Option<Connection>,
+    source: AiSource,
+    out: &mut Vec<RawRecord>,
+) -> bool {
+    let Some(conn) = conn else {
+        return false;
     };
 
     let sql = "SELECT conversation_id, title, workspace_uris, CAST(strftime('%s', last_modified_time) AS INTEGER)
@@ -217,7 +332,7 @@ fn scan_antigravity_db(db_path: &Path, source: AiSource, out: &mut Vec<RawRecord
                  AND killed = 0
                  AND workspace_uris <> ''";
     let Ok(mut stmt) = conn.prepare(sql) else {
-        return;
+        return false;
     };
     let Ok(rows) = stmt.query_map([], |row| {
         let id: String = row.get(0)?;
@@ -226,7 +341,7 @@ fn scan_antigravity_db(db_path: &Path, source: AiSource, out: &mut Vec<RawRecord
         let ts: Option<i64> = row.get(3)?;
         Ok((id, title, uris_json, ts.unwrap_or(0)))
     }) else {
-        return;
+        return false;
     };
 
     let fallback_name = match source {
@@ -250,6 +365,7 @@ fn scan_antigravity_db(db_path: &Path, source: AiSource, out: &mut Vec<RawRecord
             paths,
         });
     }
+    true
 }
 
 fn parse_workspace_uris(uris_json: &str) -> Vec<PathBuf> {
@@ -343,5 +459,50 @@ mod tests {
     fn cleans_multiline_titles() {
         assert_eq!(clean_title("\n  你好世界\n第二行", "fallback"), "你好世界");
         assert_eq!(clean_title("   \n ", "fallback"), "fallback");
+    }
+
+    #[test]
+    fn merge_preserves_counts_when_one_db_temporarily_locked() {
+        let pid = uuid::Uuid::new_v4();
+        let mut prev = HashMap::new();
+        prev.insert(
+            pid,
+            ProjectAiSummary {
+                codex_count: 3,
+                agy_cli_count: 6,
+                agy_desktop_count: 5,
+                items: vec![AiConversationItem {
+                    id: "agy-1".into(),
+                    source: AiSource::AgyCli,
+                    title: "AGY 历史".into(),
+                    updated_at_secs: 100,
+                }],
+            },
+        );
+        let partial = ScanOutcome {
+            summaries: HashMap::from([(
+                pid,
+                ProjectAiSummary {
+                    codex_count: 4,
+                    agy_cli_count: 0,
+                    agy_desktop_count: 0,
+                    items: vec![AiConversationItem {
+                        id: "cx-1".into(),
+                        source: AiSource::Codex,
+                        title: "Codex 新对话".into(),
+                        updated_at_secs: 200,
+                    }],
+                },
+            )]),
+            codex_ok: true,
+            agy_cli_ok: false,
+            agy_desktop_ok: false,
+        };
+        let merged = merge_scan_outcome(&prev, partial);
+        let s = merged.get(&pid).unwrap();
+        assert_eq!(s.codex_count, 4);
+        assert_eq!(s.agy_cli_count, 6);
+        assert_eq!(s.agy_desktop_count, 5);
+        assert_eq!(s.items.len(), 2);
     }
 }

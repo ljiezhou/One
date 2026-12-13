@@ -1053,15 +1053,16 @@ impl AppShell {
             return;
         }
         cx.spawn(async move |this, cx| {
-            let summaries = cx
+            let outcome = cx
                 .background_executor()
                 .spawn(async move {
                     ai_conversations::scan_projects_ai_conversations(&project_roots)
                 })
                 .await;
             let _ = this.update(cx, |shell, cx| {
-                if shell.ai_summaries != summaries {
-                    shell.ai_summaries = summaries;
+                let merged = ai_conversations::merge_scan_outcome(&shell.ai_summaries, outcome);
+                if shell.ai_summaries != merged {
+                    shell.ai_summaries = merged;
                     cx.notify();
                 }
             });

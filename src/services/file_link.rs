@@ -164,8 +164,8 @@ pub fn find_file_path_at_col(
         }
     }
 
-    // Quick heuristic: must contain '/' and not be an http(s) URL
-    if !token.contains('/')
+    // Quick heuristic: must look like a path (contains '/') or a filename with an extension (contains '.')
+    if (!token.contains('/') && !token.contains('.'))
         || token.starts_with("http://")
         || token.starts_with("https://")
         || token.len() < 3
@@ -266,8 +266,42 @@ pub fn is_external_only_binary(path: &Path) -> bool {
     };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "apk" | "ipa" | "aab" | "zip" | "tar" | "gz" | "7z" | "rar" | "dmg" | "pkg" | "jar" | "aar" | "so" | "dylib" | "exe" | "pdf" | "docx" | "xlsx" | "pptx" | "mp4" | "mov" | "mp3"
+        "apk"
+            | "ipa"
+            | "aab"
+            | "zip"
+            | "tar"
+            | "gz"
+            | "7z"
+            | "rar"
+            | "dmg"
+            | "pkg"
+            | "jar"
+            | "aar"
+            | "so"
+            | "dylib"
+            | "exe"
+            | "pdf"
+            | "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "ppt"
+            | "pptx"
+            | "pages"
+            | "numbers"
+            | "key"
+            | "mp4"
+            | "mov"
+            | "mp3"
     )
+}
+
+/// True when `raw` points to a local directory or an unpreviewable binary/Office file
+/// that should open/reveal directly in Finder even when the terminal app enables mouse mode.
+pub fn is_finder_only_link(raw: &str, base_dir: Option<&Path>) -> bool {
+    parse_file_link(raw, base_dir)
+        .is_some_and(|t| t.path.is_dir() || is_external_only_binary(&t.path))
 }
 
 fn is_path_delimiter(ch: char) -> bool {

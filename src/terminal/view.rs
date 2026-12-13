@@ -529,7 +529,34 @@ impl TerminalView {
         let term_mode = *self.backend.term.lock().mode();
         let force_local_selection = event.modifiers.shift;
 
+        // Right-click on any detected link/file/directory opens/reveals it in Finder (even in TUI mouse mode!)
+        if event.button == MouseButton::Right {
+            if let Some(link) = self.detect_link_at_pixel(event.position) {
+                cx.emit(TerminalViewEvent::LinkRightClicked { url: link.url });
+                cx.stop_propagation();
+                return;
+            }
+        }
+
         if !force_local_selection && term_mode.intersects(TermMode::MOUSE_MODE) {
+            // In TUI mouse mode (e.g. Codex CLI):
+            // - Left-click on unpreviewable files (.docx/.pdf/.xlsx/.apk...) or directories opens Finder directly
+            // - Cmd+Click on any link handles it in One instead of forwarding to the TUI
+            if event.button == MouseButton::Left {
+                if let Some(link) = self.detect_link_at_pixel(event.position) {
+                    let cwd = self.backend.current_cwd();
+                    if event.modifiers.platform
+                        || file_link::is_finder_only_link(&link.url, cwd.as_deref())
+                    {
+                        cx.emit(TerminalViewEvent::LinkClicked {
+                            url: link.url,
+                            alt_pressed: event.modifiers.alt,
+                        });
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+            }
             let btn = match event.button {
                 MouseButton::Left => 0,
                 MouseButton::Middle => 1,
@@ -540,14 +567,6 @@ impl TerminalView {
             let row = (pt.line.0 + display_offset).max(0) as usize;
             self.encode_sgr_mouse(btn, pt.column.0, row, true);
             return;
-        }
-
-        if event.button == MouseButton::Right {
-            if let Some(link) = self.detect_link_at_pixel(event.position) {
-                cx.emit(TerminalViewEvent::LinkRightClicked { url: link.url });
-                cx.stop_propagation();
-                return;
-            }
         }
 
         if event.button == MouseButton::Left {
