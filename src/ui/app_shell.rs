@@ -21,6 +21,7 @@ use crate::terminal::{TerminalView, TerminalViewEvent};
 use crate::ui::browser_view::{self, BrowserView};
 use crate::ui::file_preview::FilePreviewView;
 use crate::ui::rename_input::{RenameInput, RenameInputEvent, RenameTarget};
+use crate::ui::search_input::{SearchInput, SearchInputEvent};
 use crate::ui::theme::{Theme, rgba};
 
 #[derive(Clone, Debug)]
@@ -106,6 +107,9 @@ pub struct AppShell {
     pub(crate) git_branches: HashMap<ProjectId, Option<String>>,
     pub(crate) rename_input: Option<Entity<RenameInput>>,
     pub(crate) rename_sub: Option<Subscription>,
+    pub(crate) sidebar_search_input: Entity<SearchInput>,
+    pub(crate) archived_search_input: Entity<SearchInput>,
+    pub(crate) _search_subs: Vec<Subscription>,
     pub(crate) drag_state: Option<DragState>,
     pub(crate) last_window_size: (f32, f32),
     pub(crate) ui_wakeup_tx: Sender<TerminalId>,
@@ -154,6 +158,80 @@ impl AppShell {
             git_branches.insert(p.id, br);
         }
 
+        let sidebar_search_input = {
+            let t = theme.clone();
+            cx.new(|cx| SearchInput::new("搜索项目 / 会话 (⌘P)...", t, cx))
+        };
+        let archived_search_input = {
+            let t = theme.clone();
+            cx.new(|cx| SearchInput::new("搜索已隐藏项目名称或路径...", t, cx))
+        };
+
+        let sub_sidebar_search = cx.subscribe_in(
+            &sidebar_search_input,
+            window,
+            |shell, input, event: &SearchInputEvent, window, cx| match event {
+                SearchInputEvent::Changed => cx.notify(),
+                SearchInputEvent::Submit => {
+                    let q = input.read(cx).text().trim().to_lowercase();
+                    if q.is_empty() {
+                        shell.focus_active_terminal(window, cx);
+                        return;
+                    }
+                    // Prefer first matching visible project, otherwise restore first matching archived project
+                    let visible_match = shell
+                        .data
+                        .projects
+                        .iter()
+                        .find(|p| !p.archived && project_matches_query(p, &q))
+                        .and_then(|p| p.sessions.first().map(|s| s.id));
+                    if let Some(sid) = visible_match {
+                        input.update(cx, |i, cx| i.clear(cx));
+                        shell.select_session(sid, window, cx);
+                    } else if let Some(pid) = shell
+                        .data
+                        .projects
+                        .iter()
+                        .find(|p| p.archived && project_matches_query(p, &q))
+                        .map(|p| p.id)
+                    {
+                        input.update(cx, |i, cx| i.clear(cx));
+                        shell.restore_archived_project(pid, window, cx);
+                    }
+                }
+                SearchInputEvent::Escape => {
+                    shell.focus_active_terminal(window, cx);
+                    cx.notify();
+                }
+            },
+        );
+
+        let sub_archived_search = cx.subscribe_in(
+            &archived_search_input,
+            window,
+            |shell, input, event: &SearchInputEvent, window, cx| match event {
+                SearchInputEvent::Changed => cx.notify(),
+                SearchInputEvent::Submit => {
+                    let q = input.read(cx).text().trim().to_lowercase();
+                    if let Some(pid) = shell
+                        .data
+                        .projects
+                        .iter()
+                        .find(|p| p.archived && (q.is_empty() || project_matches_query(p, &q)))
+                        .map(|p| p.id)
+                    {
+                        input.update(cx, |i, cx| i.clear(cx));
+                        shell.restore_archived_project(pid, window, cx);
+                    }
+                }
+                SearchInputEvent::Escape => {
+                    shell.archived_projects_modal = false;
+                    shell.focus_active_terminal(window, cx);
+                    cx.notify();
+                }
+            },
+        );
+
         let mut shell = Self {
             data,
             config,
@@ -166,6 +244,9 @@ impl AppShell {
             git_branches,
             rename_input: None,
             rename_sub: None,
+            sidebar_search_input,
+            archived_search_input,
+            _search_subs: vec![sub_sidebar_search, sub_archived_search],
             drag_state: None,
             last_window_size: (1360.0, 860.0),
             ui_wakeup_tx,
@@ -1423,6 +1504,25 @@ impl AppShell {
         cx.notify();
     }
 
+    pub(crate) fn open_archived_projects_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.archived_projects_modal = true;
+        self.archived_search_input.update(cx, |i, cx| i.clear(cx));
+        let fh = self.archived_search_input.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn focus_sidebar_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.data.sidebar_hidden = false;
+        let fh = self.sidebar_search_input.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+        cx.notify();
+    }
+
     pub(crate) fn project_ai_process_names(&self, project_id: ProjectId) -> Vec<String> {
         let Some(project) = self.data.projects.iter().find(|p| p.id == project_id) else {
             return Vec::new();
@@ -1892,6 +1992,10 @@ impl AppShell {
                 self.data.sidebar_hidden = !self.data.sidebar_hidden;
                 self.mark_dirty();
                 cx.notify();
+                cx.stop_propagation();
+            }
+            ("p", false) => {
+                self.focus_sidebar_search(window, cx);
                 cx.stop_propagation();
             }
             ("o", false) => {
@@ -2710,6 +2814,27 @@ fn find_split_extent(node: &SplitNode, target: SplitId, w: f32, h: f32) -> Optio
             }
         }
     }
+}
+
+pub(crate) fn project_matches_query(
+    project: &crate::model::project::Project,
+    query_lower: &str,
+) -> bool {
+    if query_lower.is_empty() {
+        return true;
+    }
+    if project.name.to_lowercase().contains(query_lower) {
+        return true;
+    }
+    if let Some(ref root) = project.root_path {
+        if root.to_string_lossy().to_lowercase().contains(query_lower) {
+            return true;
+        }
+    }
+    project
+        .sessions
+        .iter()
+        .any(|s| s.title.to_lowercase().contains(query_lower))
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {

@@ -82,6 +82,7 @@ pub struct TerminalView {
     last_metrics: CellMetrics,
     dragging_selection: bool,
     mouse_down_pos: Option<Point<Pixels>>,
+    pending_mouse_mode_click: Option<(Point<Pixels>, TermPoint, Side, usize, usize)>,
     hovered_link: Option<HoveredLink>,
     marked_text: Option<String>,
     cursor_screen_bounds: Bounds<Pixels>,
@@ -134,6 +135,7 @@ impl TerminalView {
             },
             dragging_selection: false,
             mouse_down_pos: None,
+            pending_mouse_mode_click: None,
             hovered_link: None,
             marked_text: None,
             cursor_screen_bounds: Bounds::default(),
@@ -526,6 +528,14 @@ impl TerminalView {
         cx.emit(TerminalViewEvent::Clicked(self.id));
 
         let (pt, side) = self.pixel_to_grid(event.position);
+        if event.button == MouseButton::Left {
+            if let Some((_, _, _, sgr_col, sgr_row)) = self.pending_mouse_mode_click.take() {
+                self.encode_sgr_mouse(0, sgr_col, sgr_row, true);
+                self.encode_sgr_mouse(0, sgr_col, sgr_row, false);
+                return;
+            }
+        }
+
         let term_mode = *self.backend.term.lock().mode();
         let force_local_selection = event.modifiers.shift;
 
@@ -557,14 +567,22 @@ impl TerminalView {
                     }
                 }
             }
+            let display_offset = self.backend.term.lock().grid().display_offset() as i32;
+            let row = (pt.line.0 + display_offset).max(0) as usize;
+            if event.button == MouseButton::Left {
+                // Defer SGR click until mouse-up: if the user drags (>= 4px), promote seamlessly
+                // to local text selection so normal drag + Cmd+C works inside Codex / TUI apps!
+                self.backend.term.lock().selection = None;
+                self.pending_mouse_mode_click =
+                    Some((event.position, pt, side, pt.column.0, row));
+                cx.notify();
+                return;
+            }
             let btn = match event.button {
-                MouseButton::Left => 0,
                 MouseButton::Middle => 1,
                 MouseButton::Right => 2,
                 _ => return,
             };
-            let display_offset = self.backend.term.lock().grid().display_offset() as i32;
-            let row = (pt.line.0 + display_offset).max(0) as usize;
             self.encode_sgr_mouse(btn, pt.column.0, row, true);
             return;
         }
@@ -591,6 +609,29 @@ impl TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some((down_pos, down_pt, down_side, _, _)) = self.pending_mouse_mode_click {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.pending_mouse_mode_click = None;
+                return;
+            }
+            let dx = (f32::from(event.position.x) - f32::from(down_pos.x)).abs();
+            let dy = (f32::from(event.position.y) - f32::from(down_pos.y)).abs();
+            if dx >= 4.0 || dy >= 4.0 {
+                self.pending_mouse_mode_click = None;
+                let (pt, side) = self.pixel_to_grid(event.position);
+                {
+                    let mut term = self.backend.term.lock();
+                    let mut sel = Selection::new(SelectionType::Simple, down_pt, down_side);
+                    sel.update(pt, side);
+                    term.selection = Some(sel);
+                }
+                self.mouse_down_pos = Some(down_pos);
+                self.dragging_selection = true;
+                cx.notify();
+            }
+            return;
+        }
+
         if !self.dragging_selection {
             let next_hover = self.detect_link_at_pixel(event.position);
             if self.hovered_link != next_hover {
@@ -615,6 +656,14 @@ impl TerminalView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if event.button == MouseButton::Left {
+            if let Some((_, _, _, sgr_col, sgr_row)) = self.pending_mouse_mode_click.take() {
+                self.encode_sgr_mouse(0, sgr_col, sgr_row, true);
+                self.encode_sgr_mouse(0, sgr_col, sgr_row, false);
+                return;
+            }
+        }
+
         let term_mode = *self.backend.term.lock().mode();
         if !self.dragging_selection && !event.modifiers.shift && term_mode.intersects(TermMode::MOUSE_MODE) {
             let (pt, _) = self.pixel_to_grid(event.position);

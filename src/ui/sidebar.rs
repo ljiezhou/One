@@ -7,7 +7,7 @@ use gpui::{
 use crate::model::{ProjectId, SessionId, TerminalId, WorkspaceData};
 use crate::services::file_link::FileLinkTarget;
 use crate::services::ai_conversations::AiSource;
-use crate::ui::app_shell::{AppShell, ProjectAiState};
+use crate::ui::app_shell::{AppShell, ProjectAiState, project_matches_query};
 use crate::ui::rename_input::RenameTarget;
 use crate::ui::theme::{Theme, rgb, rgba};
 
@@ -65,12 +65,93 @@ impl AppShell {
         let accent_color = self.theme.accent;
         let preview_theme = self.theme.clone();
 
+        let sidebar_query = self.sidebar_search_input.read(cx).text().trim().to_lowercase();
+        let archived_matches: Vec<_> = if sidebar_query.is_empty() {
+            Vec::new()
+        } else {
+            self.data
+                .projects
+                .iter()
+                .filter(|p| p.archived && project_matches_query(p, &sidebar_query))
+                .map(|p| {
+                    let pid = p.id;
+                    let name = p.name.clone();
+                    let short_path = p.root_path.as_deref().map(short_display_path);
+                    div()
+                        .id(SharedString::from(format!("search-archived-{}", pid)))
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(self.theme.project_group_bg)
+                        .border_1()
+                        .border_color(self.theme.border)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(self.theme.text_primary)
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .child(name),
+                                )
+                                .when_some(short_path, |el, sp| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(self.theme.text_muted)
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .child(sp),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("search-restore-{}", pid)))
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(4.0))
+                                .flex_shrink_0()
+                                .bg(self.theme.accent)
+                                .hover(|s| s.opacity(0.9))
+                                .cursor(CursorStyle::PointingHand)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0x0b0e14))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |shell, _, window, cx| {
+                                        cx.stop_propagation();
+                                        shell.sidebar_search_input.update(cx, |i, cx| i.clear(cx));
+                                        shell.restore_archived_project(pid, window, cx);
+                                    }),
+                                )
+                                .child("恢复"),
+                        )
+                })
+                .collect()
+        };
+
         let project_views: Vec<_> = self
             .data
             .projects
             .iter()
             .enumerate()
-            .filter(|(_, p)| !p.archived)
+            .filter(|(_, p)| !p.archived && project_matches_query(p, &sidebar_query))
             .map(|(project_idx, project)| {
                 let project_id = project.id;
                 let collapsed = project.collapsed;
@@ -846,6 +927,14 @@ impl AppShell {
             )
             .child(
                 div()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .border_b_1()
+                    .border_color(self.theme.border)
+                    .child(self.sidebar_search_input.clone()),
+            )
+            .child(
+                div()
                     .id("sidebar-scroll")
                     .flex_1()
                     .min_h(px(0.0))
@@ -853,6 +942,25 @@ impl AppShell {
                     .px(px(8.0))
                     .py(px(8.0))
                     .children(project_views)
+                    .when(!archived_matches.is_empty(), |el| {
+                        let count = archived_matches.len();
+                        el.child(
+                            div()
+                                .mt(px(4.0))
+                                .mb(px(6.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .px(px(4.0))
+                                        .text_size(px(10.5))
+                                        .text_color(self.theme.text_muted)
+                                        .child(format!("已隐藏匹配 ({})", count)),
+                                )
+                                .children(archived_matches),
+                        )
+                    })
                     .child(
                         // Bottom drop slot so any project can be dragged to the very end of the list
                         div()
@@ -895,10 +1003,9 @@ impl AppShell {
                                 .justify_between()
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(|shell, _, _, cx| {
+                                    cx.listener(|shell, _, window, cx| {
                                         cx.stop_propagation();
-                                        shell.archived_projects_modal = true;
-                                        cx.notify();
+                                        shell.open_archived_projects_modal(window, cx);
                                     }),
                                 )
                                 .child(
@@ -1540,11 +1647,12 @@ impl AppShell {
         &self,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let query = self.archived_search_input.read(cx).text().trim().to_lowercase();
         let rows: Vec<_> = self
             .data
             .projects
             .iter()
-            .filter(|p| p.archived)
+            .filter(|p| p.archived && project_matches_query(p, &query))
             .map(|p| {
                 let pid = p.id;
                 let name = p.name.clone();
@@ -1787,6 +1895,7 @@ impl AppShell {
                             .text_color(self.theme.text_muted)
                             .child("点击「恢复」可将项目重新显示回左侧列表，会话与布局结构均完整保留。"),
                     )
+                    .child(self.archived_search_input.clone())
                     .child(
                         div()
                             .id("archived-modal-list")
