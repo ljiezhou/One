@@ -46,6 +46,7 @@ pub(crate) struct RuntimeTerminalMeta {
     pub recent_output: bool,
     pub ai_active_ticks: u16,
     pub ai_idle_ticks: u16,
+    pub shell_idle_ticks: u16,
     pub ai_notified_idle: bool,
     pub ai_notified_attention: bool,
 }
@@ -58,6 +59,7 @@ impl Default for RuntimeTerminalMeta {
             recent_output: false,
             ai_active_ticks: 0,
             ai_idle_ticks: 0,
+            shell_idle_ticks: 0,
             ai_notified_idle: false,
             ai_notified_attention: false,
         }
@@ -119,6 +121,7 @@ pub struct AppShell {
     pub(crate) pending_link: Option<String>,
     pub(crate) ai_summaries: HashMap<ProjectId, ProjectAiSummary>,
     pub(crate) agy_live_titles: HashMap<TerminalId, String>,
+    pub(crate) pending_auto_resume: HashSet<TerminalId>,
     pub(crate) history_modal: Option<ProjectId>,
     pub(crate) pending_archive_project: Option<ProjectId>,
     pub(crate) archived_projects_modal: bool,
@@ -233,6 +236,20 @@ impl AppShell {
             },
         );
 
+        // Collect all tabs persisted with an active AI resume command so they auto-resume when spawned
+        let mut pending_auto_resume = HashSet::new();
+        for p in &data.projects {
+            for s in &p.sessions {
+                for pane in s.layout.all_panes() {
+                    for tab in &pane.tabs {
+                        if tab.resume_command.is_some() {
+                            pending_auto_resume.insert(tab.id);
+                        }
+                    }
+                }
+            }
+        }
+
         let mut shell = Self {
             data,
             config,
@@ -257,6 +274,7 @@ impl AppShell {
             pending_link: None,
             ai_summaries: HashMap::new(),
             agy_live_titles: HashMap::new(),
+            pending_auto_resume,
             history_modal: None,
             pending_archive_project: None,
             archived_projects_modal: false,
@@ -467,6 +485,26 @@ impl AppShell {
                             prev.ai_notified_idle = false;
                             prev.ai_notified_attention = false;
                         }
+
+                        // If a terminal stays idle at a plain shell prompt (~4.2s) with no foreground
+                        // process and no pending startup auto-resume, clear its persisted `resume_command`
+                        // so exited conversations won't unexpectedly re-open on next restart.
+                        if fg_process.is_none() && !shell.pending_auto_resume.contains(&id) {
+                            prev.shell_idle_ticks = prev.shell_idle_ticks.saturating_add(1);
+                            if prev.shell_idle_ticks == 6 {
+                                for project in &mut shell.data.projects {
+                                    for session in &mut project.sessions {
+                                        if let Some(tab) = session.layout.find_tab_mut(id) {
+                                            if tab.resume_command.take().is_some() {
+                                                shell.dirty_persistence = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            prev.shell_idle_ticks = 0;
+                        }
                     }
 
                     // Every ~2.1s, refresh live AGY CLI conversation titles (via presence lock -> SQLite)
@@ -650,6 +688,23 @@ impl AppShell {
         self.terminals.insert(id, entity);
         self.terminal_subs.insert(id, sub);
         self.terminal_meta.insert(id, RuntimeTerminalMeta::default());
+
+        // Auto-resume persisted AI CLI conversation (agy / codex) after restart
+        if self.pending_auto_resume.remove(&id) {
+            if let Some(cmd) = tab.resume_command.clone() {
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(320))
+                        .await;
+                    let _ = this.update(cx, |shell, cx| {
+                        if let Some(view) = shell.terminals.get(&id).cloned() {
+                            view.update(cx, |v, _| v.send_command(&cmd));
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
     }
 
     pub(crate) fn ensure_active_session_terminals(
@@ -1144,41 +1199,92 @@ impl AppShell {
 
     pub(crate) fn refresh_agy_live_titles(&self, cx: &mut Context<Self>) {
         let mut agy_targets: Vec<(TerminalId, u32)> = Vec::new();
+        let mut codex_targets: Vec<(TerminalId, u32, Option<PathBuf>, Option<String>)> = Vec::new();
         for (&tid, view) in &self.terminals {
-            if let Some((pid, name)) = view.read(cx).active_child_process() {
+            let v = view.read(cx);
+            if let Some((pid, name)) = v.active_child_process() {
                 if name.eq_ignore_ascii_case("agy") {
                     agy_targets.push((tid, pid));
+                } else if name.eq_ignore_ascii_case("codex") {
+                    codex_targets.push((tid, pid, v.current_cwd(), v.latest_title()));
                 }
             }
         }
-        if agy_targets.is_empty() {
+        if agy_targets.is_empty() && codex_targets.is_empty() {
             return;
         }
         cx.spawn(async move |this, cx| {
-            let resolved: HashMap<TerminalId, String> = cx
+            let (resolved_titles, resolved_resumes): (
+                HashMap<TerminalId, String>,
+                HashMap<TerminalId, String>,
+            ) = cx
                 .background_executor()
                 .spawn(async move {
                     let mut tid_to_cid: Vec<(TerminalId, String)> = Vec::new();
                     let mut cids: Vec<String> = Vec::new();
+                    let mut resumes: HashMap<TerminalId, String> = HashMap::new();
+
                     for (tid, pid) in agy_targets {
                         if let Some(cid) = crate::terminal::platform::get_agy_conversation_id(pid) {
+                            resumes.insert(tid, format!("agy --resume {}", cid));
                             cids.push(cid.clone());
                             tid_to_cid.push((tid, cid));
                         }
                     }
-                    let titles = ai_conversations::lookup_agy_cli_titles(&cids);
-                    let mut out = HashMap::new();
-                    for (tid, cid) in tid_to_cid {
-                        if let Some(title) = titles.get(&cid) {
-                            out.insert(tid, title.clone());
+
+                    for (tid, pid, cwd, osc_title) in codex_targets {
+                        let mut thread_id: Option<String> = None;
+                        if let Some(args) = crate::terminal::platform::get_process_args(pid) {
+                            if let Some(pos) = args.iter().position(|a| a == "resume") {
+                                if let Some(cand) = args.get(pos + 1) {
+                                    if !cand.starts_with('-') && cand.len() >= 8 {
+                                        thread_id = Some(cand.clone());
+                                    }
+                                }
+                            }
+                        }
+                        if thread_id.is_none() {
+                            if let Some(dir) = cwd.as_deref() {
+                                thread_id = ai_conversations::lookup_codex_thread_id(
+                                    dir,
+                                    osc_title.as_deref(),
+                                );
+                            }
+                        }
+                        if let Some(cid) = thread_id {
+                            resumes.insert(tid, format!("codex resume {}", cid));
                         }
                     }
-                    out
+
+                    let titles = ai_conversations::lookup_agy_cli_titles(&cids);
+                    let mut title_map = HashMap::new();
+                    for (tid, cid) in tid_to_cid {
+                        if let Some(title) = titles.get(&cid) {
+                            title_map.insert(tid, title.clone());
+                        }
+                    }
+                    (title_map, resumes)
                 })
                 .await;
             let _ = this.update(cx, |shell, cx| {
-                if shell.agy_live_titles != resolved {
-                    shell.agy_live_titles = resolved;
+                let mut changed = false;
+                if shell.agy_live_titles != resolved_titles {
+                    shell.agy_live_titles = resolved_titles;
+                    changed = true;
+                }
+                for (tid, cmd) in resolved_resumes {
+                    for project in &mut shell.data.projects {
+                        for session in &mut project.sessions {
+                            if let Some(tab) = session.layout.find_tab_mut(tid) {
+                                if tab.resume_command.as_deref() != Some(cmd.as_str()) {
+                                    tab.resume_command = Some(cmd.clone());
+                                    shell.dirty_persistence = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if changed {
                     cx.notify();
                 }
             });
@@ -1306,18 +1412,21 @@ impl AppShell {
             if let Some((pane_id, idx, mut existing)) = reusable_idx {
                 let already = self.terminals.contains_key(&existing.id);
                 existing.title = tab_title.clone();
+                existing.resume_command = Some(cmd.clone());
                 if let Some(session) = self.data.find_session_mut(sid) {
                     if let Some(pane) = session.layout.pane_mut(pane_id) {
                         pane.select_tab(idx);
                         if let Some(t) = pane.tabs.get_mut(idx) {
                             t.title = tab_title;
+                            t.resume_command = Some(cmd.clone());
                         }
                     }
                     session.touch();
                 }
                 (existing.id, existing, already)
             } else {
-                let tab = TerminalTab::new(cwd.clone(), tab_title);
+                let mut tab = TerminalTab::new(cwd.clone(), tab_title);
+                tab.resume_command = Some(cmd.clone());
                 let tid = tab.id;
                 let tab_clone = tab.clone();
                 if let Some(session) = self.data.find_session_mut(sid) {

@@ -179,3 +179,73 @@ pub fn get_agy_conversation_id(agy_pid: u32) -> Option<String> {
 pub fn get_agy_conversation_id(_agy_pid: u32) -> Option<String> {
     None
 }
+
+/// Read the argv list of a live process on macOS via `sysctl(KERN_PROCARGS2)` (zero subprocesses).
+/// Used e.g. to detect `codex resume <thread_id>`.
+#[cfg(target_os = "macos")]
+pub fn get_process_args(pid: u32) -> Option<Vec<String>> {
+    use std::ptr;
+
+    unsafe {
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+        let mut size: libc::size_t = 0;
+        if libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            ptr::null_mut(),
+            &mut size,
+            ptr::null_mut(),
+            0,
+        ) != 0
+            || size < 8
+        {
+            return None;
+        }
+        let mut buf = vec![0u8; size];
+        if libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            &mut size,
+            ptr::null_mut(),
+            0,
+        ) != 0
+            || size < 4
+        {
+            return None;
+        }
+        let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]).max(0) as usize;
+        if argc == 0 {
+            return None;
+        }
+        // Layout: [argc: i32][exec_path\0][\0...][argv[0]\0][argv[1]\0]...
+        let mut pos = 4;
+        while pos < size && buf[pos] != 0 {
+            pos += 1;
+        }
+        while pos < size && buf[pos] == 0 {
+            pos += 1;
+        }
+        let mut args = Vec::with_capacity(argc.min(16));
+        while pos < size && args.len() < argc {
+            let start = pos;
+            while pos < size && buf[pos] != 0 {
+                pos += 1;
+            }
+            if let Ok(s) = std::str::from_utf8(&buf[start..pos]) {
+                args.push(s.to_string());
+            }
+            pos += 1;
+        }
+        if args.is_empty() {
+            None
+        } else {
+            Some(args)
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn get_process_args(_pid: u32) -> Option<Vec<String>> {
+    None
+}

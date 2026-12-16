@@ -467,6 +467,68 @@ pub fn lookup_agy_cli_titles(conversation_ids: &[String]) -> HashMap<String, Str
     out
 }
 
+/// Find the most likely Codex thread ID for a live `codex` process given its CWD
+/// and optional OSC window title (e.g. `规划项目拆分与合作机制 | 13_MYProject`).
+pub fn lookup_codex_thread_id(cwd: &Path, osc_title: Option<&str>) -> Option<String> {
+    let home = dirs::home_dir()?;
+    let db_path = find_latest_codex_state_db(&home)?;
+    let conn = open_readonly_sqlite(&db_path).or_else(|| open_immutable_sqlite(&db_path))?;
+
+    let sql = "SELECT id, COALESCE(NULLIF(name, ''), NULLIF(title, ''), first_user_message, ''), cwd
+               FROM threads
+               WHERE archived = 0
+                 AND attached_thread_parent_id IS NULL
+                 AND source NOT LIKE '{\"subagent\"%'
+               ORDER BY updated_at DESC
+               LIMIT 40";
+    let mut stmt = conn.prepare(sql).ok()?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .ok()?;
+
+    let norm_cwd = normalize_path(cwd);
+    let title_hint = osc_title
+        .map(|t| {
+            t.split('|')
+                .next()
+                .unwrap_or(t)
+                .trim()
+                .trim_start_matches(['·', '•', '✳', '⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏', ' '])
+                .trim()
+                .to_lowercase()
+        })
+        .filter(|t| !t.is_empty() && t != "codex");
+
+    let mut first_cwd_match: Option<String> = None;
+    for row in rows.flatten() {
+        let (id, raw_title, row_cwd) = row;
+        if row_cwd.trim().is_empty() {
+            continue;
+        }
+        let norm_row = normalize_path(Path::new(&row_cwd));
+        if !path_matches_project(&norm_row, &norm_cwd) && !path_matches_project(&norm_cwd, &norm_row)
+        {
+            continue;
+        }
+        if first_cwd_match.is_none() {
+            first_cwd_match = Some(id.clone());
+        }
+        if let Some(ref hint) = title_hint {
+            let cleaned = clean_title(&raw_title, "").to_lowercase();
+            if !cleaned.is_empty() && (cleaned.contains(hint) || hint.contains(&cleaned)) {
+                return Some(id);
+            }
+        }
+    }
+    first_cwd_match
+}
+
 fn clean_title(raw: &str, fallback: &str) -> String {
     let first_line = raw
         .lines()

@@ -56,6 +56,10 @@ pub struct TerminalTab {
     pub cwd: PathBuf,
     #[serde(default)]
     pub kind: TabKind,
+    /// Optional AI CLI resume command (e.g. `agy --resume <id>` or `codex resume <id>`)
+    /// persisted so active AI conversations automatically resume after restarting One.
+    #[serde(default)]
+    pub resume_command: Option<String>,
 }
 
 impl TerminalTab {
@@ -66,6 +70,7 @@ impl TerminalTab {
             custom_title: None,
             cwd,
             kind: TabKind::Terminal,
+            resume_command: None,
         }
     }
 
@@ -85,6 +90,7 @@ impl TerminalTab {
             custom_title: None,
             cwd: PathBuf::new(),
             kind: TabKind::Browser { url: url_str },
+            resume_command: None,
         }
     }
 
@@ -108,6 +114,7 @@ impl TerminalTab {
                 line_start,
                 line_end,
             },
+            resume_command: None,
         }
     }
 
