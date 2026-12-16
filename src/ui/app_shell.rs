@@ -1186,6 +1186,13 @@ impl AppShell {
         }
     }
 
+    pub(crate) fn open_project_in_finder(&self, project_id: ProjectId) {
+        if let Some(p) = self.data.projects.iter().find(|p| p.id == project_id) {
+            let dir = p.effective_root();
+            browser_view::reveal_local_path(&dir);
+        }
+    }
+
     pub(crate) fn toggle_session_images_expanded(
         &mut self,
         session_id: SessionId,
@@ -2485,7 +2492,31 @@ impl AppShell {
                                             )
                                             .child(label),
                                     )
-                                }),
+                                })
+                                .child(
+                                    div()
+                                        .id("tb-open-project-dir")
+                                        .ml(px(2.0))
+                                        .px(px(7.0))
+                                        .py(px(1.5))
+                                        .rounded(px(4.0))
+                                        .bg(self.theme.project_row_bg)
+                                        .hover(|s| {
+                                            s.bg(self.theme.project_row_hover)
+                                                .text_color(self.theme.text_primary)
+                                        })
+                                        .cursor(CursorStyle::PointingHand)
+                                        .text_size(px(10.5))
+                                        .text_color(self.theme.text_secondary)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |shell, _, _, cx| {
+                                                cx.stop_propagation();
+                                                shell.open_project_in_finder(proj_id);
+                                            }),
+                                        )
+                                        .child("打开目录"),
+                                ),
                         )
                     })
                     .when_some(suggestion, |el, (sid, target_root)| {

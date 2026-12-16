@@ -492,6 +492,13 @@ impl AppShell {
                                     })
                                 },
                             )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |shell, _, _, cx| {
+                                    cx.stop_propagation();
+                                    shell.open_project_in_finder(project_id);
+                                }),
+                            )
                             .on_click(cx.listener(move |shell, _, _, cx| {
                                 shell.toggle_project_collapse(project_id, cx);
                             }))
@@ -596,13 +603,26 @@ impl AppShell {
                                     .when_some(short_path.clone(), |el, sp| {
                                         el.child(
                                             div()
+                                                .id(SharedString::from(format!(
+                                                    "open-proj-dir-{}",
+                                                    project_id
+                                                )))
                                                 .flex_1()
                                                 .min_w(px(0.0))
                                                 .overflow_hidden()
                                                 .whitespace_nowrap()
                                                 .text_ellipsis()
+                                                .cursor(CursorStyle::PointingHand)
                                                 .text_size(px(10.5))
                                                 .text_color(self.theme.text_muted)
+                                                .hover(|s| s.text_color(self.theme.accent))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |shell, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        shell.open_project_in_finder(project_id);
+                                                    }),
+                                                )
                                                 .child(sp),
                                         )
                                     }),
