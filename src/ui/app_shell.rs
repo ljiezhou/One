@@ -1231,7 +1231,9 @@ impl AppShell {
             return;
         };
 
-        // Ensure project has an active session selected
+        // Prefer the currently active session if it already belongs to `project_id`;
+        // otherwise select the project's first session (or create one).
+        let current_active_sid = self.data.active_session_id;
         let target_session_id = self
             .data
             .projects
@@ -1239,6 +1241,11 @@ impl AppShell {
             .find(|p| p.id == project_id)
             .map(|p| {
                 p.collapsed = false;
+                if let Some(cur) = current_active_sid {
+                    if p.sessions.iter().any(|s| s.id == cur) {
+                        return cur;
+                    }
+                }
                 if let Some(s) = p.sessions.first() {
                     s.id
                 } else {
@@ -1259,36 +1266,105 @@ impl AppShell {
             .map(|p| p.effective_root())
             .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")));
 
-        let tab_title = format!("{} · {}", item.source.short_label(), item.title);
-        let tab = TerminalTab::new(cwd, truncate_chars(&tab_title, 26));
-        let tab_id = tab.id;
-        let tab_clone = tab.clone();
+        let tab_title = truncate_chars(
+            &format!("{} · {}", item.source.short_label(), item.title),
+            26,
+        );
 
-        if let Some(session) = self.data.find_session_mut(sid) {
-            let pane_id = session.focused_pane_id;
-            if let Some(pane) = session.layout.pane_mut(pane_id) {
-                pane.add_tab(tab);
+        // Reuse an idle terminal tab in the currently focused pane when available
+        // (preferring the active tab first, then any other idle tab in that pane)
+        // so restoring history doesn't spawn unnecessary shells.
+        let is_idle_terminal = |tab: &TerminalTab| -> bool {
+            if tab.is_side_panel() {
+                return false;
             }
-            session.touch();
-        }
+            match self.terminal_meta.get(&tab.id) {
+                None => true,
+                Some(meta) => {
+                    meta.fg_process.is_none() && meta.status != TerminalStatus::Exited
+                }
+            }
+        };
 
-        self.ensure_terminal_spawned(&tab_clone, window, cx);
+        let reusable_idx: Option<(PaneId, usize, TerminalTab)> =
+            self.data.find_session(sid).and_then(|(_, session)| {
+                let pane_id = session.focused_pane_id;
+                let pane = session.layout.pane(pane_id)?;
+                if let Some(active) = pane.active_tab() {
+                    if is_idle_terminal(active) {
+                        return Some((pane_id, pane.active_tab, active.clone()));
+                    }
+                }
+                pane.tabs
+                    .iter()
+                    .enumerate()
+                    .find(|(_, t)| is_idle_terminal(t))
+                    .map(|(idx, t)| (pane_id, idx, t.clone()))
+            });
+
+        let (tab_id, tab_to_spawn, was_already_spawned) =
+            if let Some((pane_id, idx, mut existing)) = reusable_idx {
+                let already = self.terminals.contains_key(&existing.id);
+                existing.title = tab_title.clone();
+                if let Some(session) = self.data.find_session_mut(sid) {
+                    if let Some(pane) = session.layout.pane_mut(pane_id) {
+                        pane.select_tab(idx);
+                        if let Some(t) = pane.tabs.get_mut(idx) {
+                            t.title = tab_title;
+                        }
+                    }
+                    session.touch();
+                }
+                (existing.id, existing, already)
+            } else {
+                let tab = TerminalTab::new(cwd.clone(), tab_title);
+                let tid = tab.id;
+                let tab_clone = tab.clone();
+                if let Some(session) = self.data.find_session_mut(sid) {
+                    let pane_id = session.focused_pane_id;
+                    if let Some(pane) = session.layout.pane_mut(pane_id) {
+                        pane.add_tab(tab);
+                    }
+                    session.touch();
+                }
+                (tid, tab_clone, false)
+            };
+
+        self.ensure_terminal_spawned(&tab_to_spawn, window, cx);
         self.focus_active_terminal(window, cx);
         self.mark_dirty();
         cx.notify();
 
-        // Give login shell a brief moment to initialize before executing resume command
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(280))
-                .await;
-            let _ = this.update(cx, |shell, cx| {
-                if let Some(view) = shell.terminals.get(&tab_id).cloned() {
-                    view.update(cx, |v, _| v.send_command(&cmd));
+        if was_already_spawned {
+            // Reusing a live idle shell: ensure we're in the project directory before resuming
+            let full_cmd = if let Some(view) = self.terminals.get(&tab_id) {
+                let live_cwd = view.read(cx).current_cwd();
+                if live_cwd.as_deref() != Some(cwd.as_path()) && cwd.is_dir() {
+                    let escaped = cwd.to_string_lossy().replace('\'', "'\\''");
+                    format!("cd '{}' && {}", escaped, cmd)
+                } else {
+                    cmd
                 }
-            });
-        })
-        .detach();
+            } else {
+                cmd
+            };
+            if let Some(view) = self.terminals.get(&tab_id).cloned() {
+                view.update(cx, |v, _| v.send_command(&full_cmd));
+            }
+        } else {
+            // Give newly-spawned login shell a brief moment to initialize before executing resume command
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(280))
+                    .await;
+                let _ = this.update(cx, |shell, cx| {
+                    if let Some(view) = shell.terminals.get(&tab_id).cloned() {
+                        view.update(cx, |v, _| v.send_command(&cmd));
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     pub(crate) fn reorder_project(

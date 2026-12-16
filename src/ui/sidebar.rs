@@ -1329,7 +1329,7 @@ impl AppShell {
                         div()
                             .text_size(px(11.0))
                             .text_color(self.theme.text_muted)
-                            .child("点击 Codex / AGY 对话会在当前项目新开终端标签并恢复；客户端对话仅供查看。"),
+                            .child("点击 Codex / AGY 对话会优先复用当前选中分屏的空闲终端，无空闲终端时再新开标签；客户端对话仅供查看。"),
                     )
                     .child(
                         div()
