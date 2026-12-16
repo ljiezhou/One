@@ -92,3 +92,90 @@ pub fn get_active_child_process(shell_pid: u32) -> Option<(u32, String)> {
 pub fn get_active_child_process(_shell_pid: u32) -> Option<(u32, String)> {
     None
 }
+
+/// Inspect open file descriptors of a live `agy` process to find its active
+/// `~/.gemini/antigravity-cli/presence/<conversation_id>.lock` file and return `<conversation_id>`.
+#[cfg(target_os = "macos")]
+pub fn get_agy_conversation_id(agy_pid: u32) -> Option<String> {
+    use std::ffi::CStr;
+    use std::mem;
+
+    const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
+
+    #[repr(C)]
+    struct ProcFileInfo {
+        fi_openflags: u32,
+        fi_status: u32,
+        fi_offset: libc::off_t,
+        fi_type: i32,
+        fi_guardflags: u32,
+    }
+
+    #[repr(C)]
+    struct VnodeFdInfoWithPath {
+        pfi: ProcFileInfo,
+        pvip: libc::vnode_info_path,
+    }
+
+    unsafe {
+        let needed = libc::proc_pidinfo(
+            agy_pid as libc::c_int,
+            libc::PROC_PIDLISTFDS,
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        if needed <= 0 {
+            return None;
+        }
+        let fd_size = mem::size_of::<libc::proc_fdinfo>();
+        let cap = (needed as usize / fd_size) + 16;
+        let mut fds: Vec<libc::proc_fdinfo> = vec![mem::zeroed(); cap];
+        let filled = libc::proc_pidinfo(
+            agy_pid as libc::c_int,
+            libc::PROC_PIDLISTFDS,
+            0,
+            fds.as_mut_ptr() as *mut libc::c_void,
+            (fds.len() * fd_size) as libc::c_int,
+        );
+        if filled <= 0 {
+            return None;
+        }
+        let count = filled as usize / fd_size;
+        let vnode_info_size = mem::size_of::<VnodeFdInfoWithPath>() as libc::c_int;
+
+        for fd_info in &fds[..count] {
+            if fd_info.proc_fdtype != libc::PROX_FDTYPE_VNODE as u32 {
+                continue;
+            }
+            let mut vnode_info: VnodeFdInfoWithPath = mem::zeroed();
+            let ret = libc::proc_pidfdinfo(
+                agy_pid as libc::c_int,
+                fd_info.proc_fd,
+                PROC_PIDFDVNODEPATHINFO,
+                &mut vnode_info as *mut _ as *mut libc::c_void,
+                vnode_info_size,
+            );
+            if ret <= 0 {
+                continue;
+            }
+            let cstr = CStr::from_ptr(vnode_info.pvip.vip_path.as_ptr() as *const libc::c_char);
+            let Ok(path_str) = cstr.to_str() else {
+                continue;
+            };
+            if let Some(rest) = path_str.split("/antigravity-cli/presence/").nth(1) {
+                if let Some(conv_id) = rest.strip_suffix(".lock") {
+                    if !conv_id.is_empty() && !conv_id.contains('/') {
+                        return Some(conv_id.to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn get_agy_conversation_id(_agy_pid: u32) -> Option<String> {
+    None
+}

@@ -314,6 +314,10 @@ impl TerminalView {
         self.backend.current_cwd()
     }
 
+    pub fn active_child_process(&self) -> Option<(u32, String)> {
+        self.backend.active_child_process()
+    }
+
     pub fn inspect_status(&self) -> (TerminalStatus, Option<String>) {
         self.backend.inspect_status()
     }

@@ -431,6 +431,10 @@ impl TerminalBackend {
         platform::get_process_cwd(self.shell_pid)
     }
 
+    pub fn active_child_process(&self) -> Option<(u32, String)> {
+        platform::get_active_child_process(self.shell_pid)
+    }
+
     pub fn active_images(&self, alt_screen: bool) -> Vec<ImagePlacement> {
         self.shared.graphics.lock().placements_for_screen(alt_screen)
     }

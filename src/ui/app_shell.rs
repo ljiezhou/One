@@ -118,6 +118,7 @@ pub struct AppShell {
     pub(crate) suggested_archive: Option<(SessionId, PathBuf)>,
     pub(crate) pending_link: Option<String>,
     pub(crate) ai_summaries: HashMap<ProjectId, ProjectAiSummary>,
+    pub(crate) agy_live_titles: HashMap<TerminalId, String>,
     pub(crate) history_modal: Option<ProjectId>,
     pub(crate) pending_archive_project: Option<ProjectId>,
     pub(crate) archived_projects_modal: bool,
@@ -255,6 +256,7 @@ impl AppShell {
             suggested_archive: None,
             pending_link: None,
             ai_summaries: HashMap::new(),
+            agy_live_titles: HashMap::new(),
             history_modal: None,
             pending_archive_project: None,
             archived_projects_modal: false,
@@ -363,9 +365,21 @@ impl AppShell {
                                             shell.dirty_persistence = true;
                                         }
                                     }
-                                    let desired_title = osc_title
-                                        .clone()
-                                        .filter(|t| !t.trim().is_empty())
+                                    let agy_live_title = if fg_process
+                                        .as_deref()
+                                        .is_some_and(|p| p.eq_ignore_ascii_case("agy"))
+                                    {
+                                        shell
+                                            .agy_live_titles
+                                            .get(&id)
+                                            .map(|t| format!("agy · {}", t))
+                                    } else {
+                                        None
+                                    };
+                                    let desired_title = agy_live_title
+                                        .or_else(|| {
+                                            osc_title.clone().filter(|t| !t.trim().is_empty())
+                                        })
                                         .or_else(|| fg_process.clone())
                                         .or_else(|| {
                                             tab.cwd
@@ -453,6 +467,11 @@ impl AppShell {
                             prev.ai_notified_idle = false;
                             prev.ai_notified_attention = false;
                         }
+                    }
+
+                    // Every ~2.1s, refresh live AGY CLI conversation titles (via presence lock -> SQLite)
+                    if tick_count % 3 == 0 {
+                        shell.refresh_agy_live_titles(cx);
                     }
 
                     // Sync embedded browser page titles & current URLs back into tab headers
@@ -1121,6 +1140,50 @@ impl AppShell {
             self.expanded_image_sessions.insert(session_id);
         }
         cx.notify();
+    }
+
+    pub(crate) fn refresh_agy_live_titles(&self, cx: &mut Context<Self>) {
+        let mut agy_targets: Vec<(TerminalId, u32)> = Vec::new();
+        for (&tid, view) in &self.terminals {
+            if let Some((pid, name)) = view.read(cx).active_child_process() {
+                if name.eq_ignore_ascii_case("agy") {
+                    agy_targets.push((tid, pid));
+                }
+            }
+        }
+        if agy_targets.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let resolved: HashMap<TerminalId, String> = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut tid_to_cid: Vec<(TerminalId, String)> = Vec::new();
+                    let mut cids: Vec<String> = Vec::new();
+                    for (tid, pid) in agy_targets {
+                        if let Some(cid) = crate::terminal::platform::get_agy_conversation_id(pid) {
+                            cids.push(cid.clone());
+                            tid_to_cid.push((tid, cid));
+                        }
+                    }
+                    let titles = ai_conversations::lookup_agy_cli_titles(&cids);
+                    let mut out = HashMap::new();
+                    for (tid, cid) in tid_to_cid {
+                        if let Some(title) = titles.get(&cid) {
+                            out.insert(tid, title.clone());
+                        }
+                    }
+                    out
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.agy_live_titles != resolved {
+                    shell.agy_live_titles = resolved;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn refresh_ai_conversations(&self, cx: &mut Context<Self>) {

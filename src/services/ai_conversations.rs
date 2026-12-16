@@ -426,6 +426,47 @@ fn normalize_path(path: &Path) -> PathBuf {
     }
 }
 
+/// Look up current titles for a set of live AGY CLI conversation IDs from
+/// `~/.gemini/antigravity-cli/conversation_summaries.db` (read-only, WAL-safe).
+pub fn lookup_agy_cli_titles(conversation_ids: &[String]) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    if conversation_ids.is_empty() {
+        return out;
+    }
+    let Some(home) = dirs::home_dir() else {
+        return out;
+    };
+    let db_path = home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("conversation_summaries.db");
+    if !db_path.is_file() {
+        return out;
+    }
+    let query_with = |conn: Option<Connection>| -> Option<HashMap<String, String>> {
+        let conn = conn?;
+        let mut stmt = conn
+            .prepare("SELECT title FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1")
+            .ok()?;
+        let mut map = HashMap::new();
+        for cid in conversation_ids {
+            if let Ok(raw_title) = stmt.query_row([cid.as_str()], |row| row.get::<_, String>(0)) {
+                let cleaned = clean_title(&raw_title, "");
+                if !cleaned.is_empty() {
+                    map.insert(cid.clone(), cleaned);
+                }
+            }
+        }
+        Some(map)
+    };
+    if let Some(m) = query_with(open_readonly_sqlite(&db_path))
+        .or_else(|| query_with(open_immutable_sqlite(&db_path)))
+    {
+        out = m;
+    }
+    out
+}
+
 fn clean_title(raw: &str, fallback: &str) -> String {
     let first_line = raw
         .lines()
