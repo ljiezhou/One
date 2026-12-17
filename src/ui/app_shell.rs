@@ -928,6 +928,7 @@ impl AppShell {
                 });
             }
             self.ensure_active_session_terminals(window, cx);
+            self.reveal_active_preview_in_file_tree(cx);
             self.mark_dirty();
             cx.notify();
             return;
@@ -966,6 +967,7 @@ impl AppShell {
         }
 
         self.ensure_terminal_spawned(&tab_clone, window, cx);
+        self.reveal_active_preview_in_file_tree(cx);
         self.mark_dirty();
         cx.notify();
     }
@@ -1227,9 +1229,13 @@ impl AppShell {
             return;
         };
 
+        let preview_path = self.active_preview_file_path();
         if let Some(existing) = self.file_tree.clone() {
             existing.update(cx, |panel, cx| {
                 panel.switch_project(project_id, name, root);
+                if let Some(ref p) = preview_path {
+                    panel.reveal_path(p);
+                }
                 cx.notify();
             });
             cx.notify();
@@ -1237,7 +1243,13 @@ impl AppShell {
         }
 
         let theme = self.theme.clone();
-        let panel = cx.new(|_| FileTreePanel::new(project_id, name, root, theme));
+        let panel = cx.new(|_| {
+            let mut p = FileTreePanel::new(project_id, name, root, theme);
+            if let Some(ref preview) = preview_path {
+                p.reveal_path(preview);
+            }
+            p
+        });
         let sub = cx.subscribe_in(
             &panel,
             window,
@@ -1270,6 +1282,37 @@ impl AppShell {
         self.file_tree = Some(panel);
         self._file_tree_sub = Some(sub);
         cx.notify();
+    }
+
+    pub(crate) fn active_preview_file_path(&self) -> Option<PathBuf> {
+        let (_, session) = self.data.active_session()?;
+        // Prefer the focused pane if it's currently showing a FilePreview tab
+        if let Some(pane) = session.layout.pane(session.focused_pane_id) {
+            if let Some(TabKind::FilePreview { path, .. }) = pane.active_tab().map(|t| &t.kind) {
+                return Some(path.clone());
+            }
+        }
+        // Otherwise check any pane in the active session whose active tab is a FilePreview
+        for pane in session.layout.all_panes() {
+            if let Some(TabKind::FilePreview { path, .. }) = pane.active_tab().map(|t| &t.kind) {
+                return Some(path.clone());
+            }
+        }
+        None
+    }
+
+    pub(crate) fn reveal_active_preview_in_file_tree(&self, cx: &mut Context<Self>) {
+        let Some(existing) = self.file_tree.clone() else {
+            return;
+        };
+        let Some(path) = self.active_preview_file_path() else {
+            return;
+        };
+        existing.update(cx, |panel, cx| {
+            if panel.reveal_path(&path) {
+                cx.notify();
+            }
+        });
     }
 
     pub(crate) fn sync_file_tree_to_active_project(&mut self, cx: &mut Context<Self>) {
@@ -1951,6 +1994,7 @@ impl AppShell {
         }
         self.ensure_active_session_terminals(window, cx);
         self.focus_active_terminal(window, cx);
+        self.reveal_active_preview_in_file_tree(cx);
         self.mark_dirty();
         cx.notify();
     }

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use gpui::{
     Context, CursorStyle, EventEmitter, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    SharedString, Window, div, prelude::*, px,
+    ScrollHandle, SharedString, Window, div, point, prelude::*, px,
 };
 
 use crate::model::ProjectId;
@@ -43,6 +43,7 @@ pub struct FileTreePanel {
     dir_cache: HashMap<PathBuf, Vec<FileEntry>>,
     show_hidden: bool,
     selected_path: Option<PathBuf>,
+    scroll_handle: ScrollHandle,
     theme: Theme,
 }
 
@@ -63,6 +64,7 @@ impl FileTreePanel {
             dir_cache: HashMap::new(),
             show_hidden: false,
             selected_path: None,
+            scroll_handle: ScrollHandle::new(),
             theme,
         };
         panel.expanded_dirs.insert(root_path.clone());
@@ -82,6 +84,80 @@ impl FileTreePanel {
         self.selected_path = None;
         self.expanded_dirs.insert(root_path.clone());
         self.load_dir(&root_path);
+    }
+
+    /// Expand all ancestor directories of `target` (if it lies within `root_path`),
+    /// highlight the file, and scroll it into view.
+    pub fn reveal_path(&mut self, target: &Path) -> bool {
+        let root_canon = self
+            .root_path
+            .canonicalize()
+            .unwrap_or_else(|_| self.root_path.clone());
+        let target_canon = target
+            .canonicalize()
+            .unwrap_or_else(|_| target.to_path_buf());
+        let Ok(rel) = target_canon.strip_prefix(&root_canon) else {
+            return false;
+        };
+
+        // If any path component is hidden or in noisy-dir list, enable `show_hidden` so it is visible
+        let needs_hidden = rel.components().any(|c| {
+            let s = c.as_os_str().to_string_lossy();
+            s.starts_with('.') || is_noisy_dir(&s)
+        });
+        if needs_hidden && !self.show_hidden {
+            self.show_hidden = true;
+            self.dir_cache.clear();
+        }
+
+        // Ensure root is loaded and expanded
+        let root_path = self.root_path.clone();
+        self.expanded_dirs.insert(root_path.clone());
+        if !self.dir_cache.contains_key(&root_path) {
+            self.load_dir(&root_path);
+        }
+
+        let mut cur = self.root_path.clone();
+        let components: Vec<_> = rel.components().collect();
+        for (idx, comp) in components.iter().enumerate() {
+            let is_last = idx + 1 == components.len();
+            let comp_name = comp.as_os_str().to_string_lossy();
+            let matched = self
+                .dir_cache
+                .get(&cur)
+                .and_then(|list| {
+                    list.iter()
+                        .find(|e| {
+                            e.name == comp_name
+                                || e.name.eq_ignore_ascii_case(&comp_name)
+                        })
+                        .map(|e| e.path.clone())
+                })
+                .unwrap_or_else(|| cur.join(comp.as_os_str()));
+
+            if !is_last {
+                self.expanded_dirs.insert(matched.clone());
+                if !self.dir_cache.contains_key(&matched) {
+                    self.load_dir(&matched);
+                }
+                cur = matched;
+            } else {
+                self.selected_path = Some(matched);
+            }
+        }
+
+        // Scroll to keep the revealed file comfortably in view
+        let mut rows = Vec::new();
+        self.collect_rows(&self.root_path, 0, &mut rows);
+        if let Some(target_idx) = rows
+            .iter()
+            .position(|r| self.selected_path.as_ref() == Some(&r.entry.path))
+        {
+            let target_y = (target_idx as f32 * 23.0 - 120.0).max(0.0);
+            self.scroll_handle
+                .set_offset(point(px(0.0), px(-target_y)));
+        }
+        true
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -460,6 +536,7 @@ impl Render for FileTreePanel {
                     .flex_1()
                     .min_h(px(0.0))
                     .overflow_y_scroll()
+                    .track_scroll(&self.scroll_handle)
                     .px(px(4.0))
                     .py(px(6.0))
                     .when(row_elements.is_empty(), |el| {
@@ -506,5 +583,21 @@ mod tests {
 
         let hidden_on = read_dir_entries(&root, true);
         assert!(hidden_on.iter().any(|e| e.name == ".git"));
+    }
+
+    #[test]
+    fn reveal_path_expands_ancestors_and_selects_nested_file() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let target = root.join("src/ui/file_tree.rs");
+        let mut panel = FileTreePanel::new(
+            uuid::Uuid::new_v4(),
+            "One".into(),
+            root.clone(),
+            Theme::default(),
+        );
+        assert!(panel.reveal_path(&target));
+        assert!(panel.expanded_dirs.contains(&root.join("src")));
+        assert!(panel.expanded_dirs.contains(&root.join("src/ui")));
+        assert_eq!(panel.selected_path, Some(target));
     }
 }
