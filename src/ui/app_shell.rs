@@ -685,7 +685,9 @@ impl AppShell {
             let font_family = self.config.font_family.clone();
             let font_size = self.data.font_size;
             let theme = self.theme.clone();
-            let entity = cx.new(|_| FilePreviewView::new(id, path, ls, le, font_family, font_size, theme));
+            let entity = cx.new(|cx| {
+                FilePreviewView::new(id, path, ls, le, font_family, font_size, theme, cx)
+            });
             self.previews.insert(id, entity);
             return;
         }
