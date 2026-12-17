@@ -20,6 +20,7 @@ use crate::services::{git, notify, project_detect};
 use crate::terminal::{TerminalView, TerminalViewEvent};
 use crate::ui::browser_view::{self, BrowserView};
 use crate::ui::file_preview::FilePreviewView;
+use crate::ui::file_tree::{FileTreeEvent, FileTreePanel};
 use crate::ui::rename_input::{RenameInput, RenameInputEvent, RenameTarget};
 use crate::ui::search_input::{SearchInput, SearchInputEvent};
 use crate::ui::theme::{Theme, rgba};
@@ -112,6 +113,8 @@ pub struct AppShell {
     pub(crate) sidebar_search_input: Entity<SearchInput>,
     pub(crate) archived_search_input: Entity<SearchInput>,
     pub(crate) _search_subs: Vec<Subscription>,
+    pub(crate) file_tree: Option<Entity<FileTreePanel>>,
+    pub(crate) _file_tree_sub: Option<Subscription>,
     pub(crate) drag_state: Option<DragState>,
     pub(crate) last_window_size: (f32, f32),
     pub(crate) ui_wakeup_tx: Sender<TerminalId>,
@@ -265,6 +268,8 @@ impl AppShell {
             sidebar_search_input,
             archived_search_input,
             _search_subs: vec![sub_sidebar_search, sub_archived_search],
+            file_tree: None,
+            _file_tree_sub: None,
             drag_state: None,
             last_window_size: (1360.0, 860.0),
             ui_wakeup_tx,
@@ -1193,6 +1198,93 @@ impl AppShell {
         }
     }
 
+    pub(crate) fn toggle_file_tree(
+        &mut self,
+        project_id: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(existing) = &self.file_tree {
+            if existing.read(cx).project_id == project_id {
+                self.file_tree = None;
+                self._file_tree_sub = None;
+                cx.notify();
+                return;
+            }
+        }
+        let Some((name, root)) = self
+            .data
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| (p.name.clone(), p.effective_root()))
+        else {
+            return;
+        };
+
+        if let Some(existing) = self.file_tree.clone() {
+            existing.update(cx, |panel, cx| {
+                panel.switch_project(project_id, name, root);
+                cx.notify();
+            });
+            cx.notify();
+            return;
+        }
+
+        let theme = self.theme.clone();
+        let panel = cx.new(|_| FileTreePanel::new(project_id, name, root, theme));
+        let sub = cx.subscribe_in(
+            &panel,
+            window,
+            |shell, _, event: &FileTreeEvent, window, cx| match event {
+                FileTreeEvent::OpenFile(path) => {
+                    if file_link::is_external_only_binary(path) {
+                        browser_view::reveal_local_path(path);
+                    } else {
+                        shell.open_file_in_preview_pane(
+                            FileLinkTarget {
+                                path: path.clone(),
+                                line_start: None,
+                                line_end: None,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                }
+                FileTreeEvent::RevealInFinder(path) => {
+                    browser_view::reveal_local_path(path);
+                }
+                FileTreeEvent::Close => {
+                    shell.file_tree = None;
+                    shell._file_tree_sub = None;
+                    cx.notify();
+                }
+            },
+        );
+        self.file_tree = Some(panel);
+        self._file_tree_sub = Some(sub);
+        cx.notify();
+    }
+
+    pub(crate) fn sync_file_tree_to_active_project(&mut self, cx: &mut Context<Self>) {
+        let Some(existing) = self.file_tree.clone() else {
+            return;
+        };
+        let Some((proj, _)) = self.data.active_session() else {
+            return;
+        };
+        let pid = proj.id;
+        let name = proj.name.clone();
+        let root = proj.effective_root();
+        existing.update(cx, |panel, cx| {
+            if panel.project_id != pid || panel.root_path != root {
+                panel.switch_project(pid, name, root);
+                cx.notify();
+            }
+        });
+    }
+
     pub(crate) fn toggle_session_images_expanded(
         &mut self,
         session_id: SessionId,
@@ -1575,6 +1667,7 @@ impl AppShell {
             }
         }
         self.focus_active_terminal(window, cx);
+        self.sync_file_tree_to_active_project(cx);
         self.mark_dirty();
         cx.notify();
     }
@@ -2124,7 +2217,8 @@ impl AppShell {
         } else {
             self.data.sidebar_width
         };
-        let ws_w = (self.last_window_size.0 - sidebar_w).max(200.0);
+        let tree_w = if self.file_tree.is_some() { 250.0 } else { 0.0 };
+        let ws_w = (self.last_window_size.0 - sidebar_w - tree_w).max(200.0);
         let ws_h = (self.last_window_size.1 - 38.0).max(200.0);
         if let Some((_, session)) = self.data.active_session() {
             if let Some(ext) = find_split_extent(&session.layout, target_split_id, ws_w, ws_h) {
@@ -2251,6 +2345,13 @@ impl AppShell {
             }
             ("p", false) => {
                 self.focus_sidebar_search(window, cx);
+                cx.stop_propagation();
+            }
+            ("e", false) => {
+                if let Some((proj, _)) = self.data.active_session() {
+                    let pid = proj.id;
+                    self.toggle_file_tree(pid, window, cx);
+                }
                 cx.stop_propagation();
             }
             ("o", false) => {
@@ -2516,7 +2617,42 @@ impl AppShell {
                                             }),
                                         )
                                         .child("打开目录"),
-                                ),
+                                )
+                                .child({
+                                    let tree_open = self
+                                        .file_tree
+                                        .as_ref()
+                                        .is_some_and(|ft| ft.read(cx).project_id == proj_id);
+                                    div()
+                                        .id("tb-toggle-file-tree")
+                                        .px(px(7.0))
+                                        .py(px(1.5))
+                                        .rounded(px(4.0))
+                                        .bg(if tree_open {
+                                            self.theme.accent_soft
+                                        } else {
+                                            self.theme.project_row_bg
+                                        })
+                                        .hover(|s| {
+                                            s.bg(self.theme.project_row_hover)
+                                                .text_color(self.theme.text_primary)
+                                        })
+                                        .cursor(CursorStyle::PointingHand)
+                                        .text_size(px(10.5))
+                                        .text_color(if tree_open {
+                                            self.theme.accent
+                                        } else {
+                                            self.theme.text_secondary
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |shell, _, window, cx| {
+                                                cx.stop_propagation();
+                                                shell.toggle_file_tree(proj_id, window, cx);
+                                            }),
+                                        )
+                                        .child("文件")
+                                }),
                         )
                     })
                     .when_some(suggestion, |el, (sid, target_root)| {

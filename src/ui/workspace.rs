@@ -24,12 +24,43 @@ impl AppShell {
         let layout = session.layout.clone();
         let focused_pane_id = session.focused_pane_id;
         let show_focus_ring = layout.pane_count() > 1;
+        let has_right_side_panel = matches!(
+            &layout,
+            SplitNode::Split {
+                direction: SplitDirection::Horizontal,
+                second,
+                ..
+            } if matches!(second.as_ref(), SplitNode::Leaf(p) if p.tabs.iter().any(|t| t.is_side_panel()))
+        );
+        let file_tree_between = self.file_tree.is_some() && has_right_side_panel;
+        let file_tree_trailing = if !has_right_side_panel {
+            self.file_tree.clone()
+        } else {
+            None
+        };
 
         div()
             .size_full()
             .p(px(4.0))
             .bg(self.theme.app_bg)
-            .child(self.render_split_node(&layout, focused_pane_id, show_focus_ring, cx))
+            .flex()
+            .flex_row()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h_full()
+                    .overflow_hidden()
+                    .child(self.render_split_node(
+                        &layout,
+                        focused_pane_id,
+                        show_focus_ring,
+                        file_tree_between,
+                        cx,
+                    )),
+            )
+            .when_some(file_tree_trailing, |el, ft| el.child(ft))
             .into_any_element()
     }
 
@@ -38,6 +69,7 @@ impl AppShell {
         node: &SplitNode,
         focused_pane_id: PaneId,
         show_focus_ring: bool,
+        insert_file_tree: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match node {
@@ -58,8 +90,15 @@ impl AppShell {
                 let r1 = ratio.clamp(0.12, 0.88);
                 let r2 = 1.0 - r1;
 
-                let first_el = self.render_split_node(first, focused_pane_id, show_focus_ring, cx);
-                let second_el = self.render_split_node(second, focused_pane_id, show_focus_ring, cx);
+                let first_el =
+                    self.render_split_node(first, focused_pane_id, show_focus_ring, false, cx);
+                let second_el =
+                    self.render_split_node(second, focused_pane_id, show_focus_ring, false, cx);
+                let middle_tree = if insert_file_tree && dir == SplitDirection::Horizontal {
+                    self.file_tree.clone()
+                } else {
+                    None
+                };
 
                 match dir {
                     SplitDirection::Horizontal => div()
@@ -109,6 +148,9 @@ impl AppShell {
                                         .hover(|s| s.bg(self.theme.divider_hover)),
                                 ),
                         )
+                        .when_some(middle_tree, |el, ft| {
+                            el.child(div().h_full().mr(px(4.0)).flex_shrink_0().child(ft))
+                        })
                         .child(
                             div()
                                 .flex_grow(r2)

@@ -684,6 +684,49 @@ impl AppShell {
                                                         )
                                                         .child(format!("历史 {}", history_total)),
                                                 )
+                                            })
+                                            .child({
+                                                let tree_open = self
+                                                    .file_tree
+                                                    .as_ref()
+                                                    .is_some_and(|ft| {
+                                                        ft.read(cx).project_id == project_id
+                                                    });
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "files-btn-{}",
+                                                        project_id
+                                                    )))
+                                                    .h(px(20.0))
+                                                    .px(px(6.0))
+                                                    .rounded(px(5.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .bg(if tree_open {
+                                                        self.theme.accent_soft
+                                                    } else {
+                                                        self.theme.sidebar_bg
+                                                    })
+                                                    .text_size(px(10.5))
+                                                    .text_color(if tree_open {
+                                                        self.theme.accent
+                                                    } else {
+                                                        self.theme.text_secondary
+                                                    })
+                                                    .hover(|s| {
+                                                        s.bg(self.theme.accent_soft)
+                                                            .text_color(self.theme.accent)
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |shell, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            shell.toggle_file_tree(
+                                                                project_id, window, cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child("文件")
                                             }),
                                     )
                                     .child(
