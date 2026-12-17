@@ -293,9 +293,47 @@ impl AppShell {
             focus_handle,
         };
 
-        // Spawn terminals only for the initially active session (lazy startup for instant launch!)
+        // Spawn terminals for the initially active session immediately (instant launch!)
         shell.ensure_active_session_terminals(window, cx);
         shell.focus_active_terminal(window, cx);
+
+        // Stagger-resume all other non-archived projects' persisted AI conversation tabs in the background
+        // so you don't need to manually click each project after restarting One.
+        let bg_resume_tabs: Vec<TerminalTab> = shell
+            .data
+            .projects
+            .iter()
+            .filter(|p| !p.archived)
+            .flat_map(|p| p.sessions.iter())
+            .flat_map(|s| s.layout.all_panes())
+            .flat_map(|pane| pane.tabs.iter())
+            .filter(|tab| tab.resume_command.is_some() && !shell.terminals.contains_key(&tab.id))
+            .cloned()
+            .collect();
+        if !bg_resume_tabs.is_empty() {
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(450))
+                    .await;
+                for tab in bg_resume_tabs {
+                    let ok = this.update_in(cx, |shell, window, cx| {
+                        if !shell.terminals.contains_key(&tab.id)
+                            && shell.pending_auto_resume.contains(&tab.id)
+                        {
+                            shell.ensure_terminal_spawned(&tab, window, cx);
+                        }
+                    });
+                    if ok.is_err() {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(160))
+                        .await;
+                }
+            })
+            .detach();
+        }
+
         shell.refresh_ai_conversations(cx);
         shell.start_background_loops(ui_wakeup_rx, cx);
         cx.observe_window_activation(window, |shell, window, _| {
