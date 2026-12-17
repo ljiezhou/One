@@ -38,6 +38,34 @@ impl gpui::Render for DraggedProjectPreview {
     }
 }
 
+#[derive(Clone, Debug)]
+struct DraggedSession {
+    project_id: ProjectId,
+    session_id: SessionId,
+    title: String,
+}
+
+struct DraggedSessionPreview {
+    title: String,
+    theme: Theme,
+}
+
+impl gpui::Render for DraggedSessionPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(7.0))
+            .bg(self.theme.session_row_active)
+            .border_1()
+            .border_color(self.theme.accent)
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(self.theme.text_primary)
+            .child(self.title.clone())
+    }
+}
+
 fn short_display_path(path: &Path) -> String {
     if let Some(home) = dirs::home_dir() {
         if let Ok(stripped) = path.strip_prefix(&home) {
@@ -193,7 +221,8 @@ impl AppShell {
                     project
                         .sessions
                         .iter()
-                        .map(|session| {
+                        .enumerate()
+                        .map(|(session_idx, session)| {
                             let sid = session.id;
                             let is_active = active_session_id == Some(sid);
                             let is_renaming = renaming_target == Some(RenameTarget::Session(sid));
@@ -223,7 +252,34 @@ impl AppShell {
                             } else {
                                 String::new()
                             };
+                            let drag_session_title = session.title.clone();
+                            let drag_session_theme = preview_theme.clone();
 
+                            div()
+                                .id(SharedString::from(format!("session-slot-{}", sid)))
+                                .w_full()
+                                .pt(px(2.0))
+                                .drag_over::<DraggedSession>(move |style, dragged, _, _| {
+                                    if dragged.project_id == project_id && dragged.session_id != sid
+                                    {
+                                        style.border_t_2().border_color(accent_color)
+                                    } else {
+                                        style
+                                    }
+                                })
+                                .on_drop(cx.listener(
+                                    move |shell, dragged: &DraggedSession, _, cx| {
+                                        if dragged.project_id == project_id {
+                                            shell.reorder_session(
+                                                project_id,
+                                                dragged.session_id,
+                                                session_idx,
+                                                cx,
+                                            );
+                                        }
+                                    },
+                                ))
+                                .child(
                             div()
                                 .id(SharedString::from(format!("session-{}", sid)))
                                 .group("session-card")
@@ -250,6 +306,22 @@ impl AppShell {
                                     self.theme.border_focused
                                 } else {
                                     self.theme.border
+                                })
+                                .when(!is_renaming, |el| {
+                                    el.on_drag(
+                                        DraggedSession {
+                                            project_id,
+                                            session_id: sid,
+                                            title: drag_session_title,
+                                        },
+                                        move |dragged, _, _, cx| {
+                                            let theme = drag_session_theme.clone();
+                                            cx.new(|_| DraggedSessionPreview {
+                                                title: dragged.title.clone(),
+                                                theme,
+                                            })
+                                        },
+                                    )
                                 })
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -433,6 +505,7 @@ impl AppShell {
                                         cx,
                                     ))
                                 })
+                                )
                         })
                         .collect()
                 };
@@ -938,8 +1011,42 @@ impl AppShell {
                                 .pl(px(4.0))
                                 .flex()
                                 .flex_col()
-                                .gap(px(4.0))
-                                .children(session_items),
+                                .gap(px(2.0))
+                                .children(session_items)
+                                .when(session_count > 1, |el| {
+                                    el.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "session-drop-end-{}",
+                                                project_id
+                                            )))
+                                            .w_full()
+                                            .h(px(8.0))
+                                            .drag_over::<DraggedSession>(
+                                                move |style, dragged, _, _| {
+                                                    if dragged.project_id == project_id {
+                                                        style
+                                                            .border_t_2()
+                                                            .border_color(accent_color)
+                                                    } else {
+                                                        style
+                                                    }
+                                                },
+                                            )
+                                            .on_drop(cx.listener(
+                                                move |shell, dragged: &DraggedSession, _, cx| {
+                                                    if dragged.project_id == project_id {
+                                                        shell.reorder_session(
+                                                            project_id,
+                                                            dragged.session_id,
+                                                            session_count,
+                                                            cx,
+                                                        );
+                                                    }
+                                                },
+                                            )),
+                                    )
+                                }),
                         )
                     })
                     )

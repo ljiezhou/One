@@ -1675,6 +1675,22 @@ impl AppShell {
         }
     }
 
+    pub(crate) fn reorder_session(
+        &mut self,
+        project_id: ProjectId,
+        dragged_id: SessionId,
+        target_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .data
+            .reorder_session(project_id, dragged_id, target_index)
+        {
+            self.mark_dirty();
+            cx.notify();
+        }
+    }
+
     pub(crate) fn open_add_project_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,

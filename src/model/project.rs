@@ -456,6 +456,33 @@ impl WorkspaceData {
         true
     }
 
+    /// Manually reorder a session within its project to `target_index` (0..=sessions.len()).
+    pub fn reorder_session(
+        &mut self,
+        project_id: ProjectId,
+        dragged_id: SessionId,
+        target_index: usize,
+    ) -> bool {
+        let Some(project) = self.projects.iter_mut().find(|p| p.id == project_id) else {
+            return false;
+        };
+        let Some(from_idx) = project.sessions.iter().position(|s| s.id == dragged_id) else {
+            return false;
+        };
+        let bounded_target = target_index.min(project.sessions.len());
+        if from_idx == bounded_target || from_idx + 1 == bounded_target {
+            return false;
+        }
+        let session = project.sessions.remove(from_idx);
+        let insert_idx = if from_idx < bounded_target {
+            bounded_target - 1
+        } else {
+            bounded_target
+        };
+        project.sessions.insert(insert_idx, session);
+        true
+    }
+
     /// Remove a session and return all terminal IDs that belonged to it.
     pub fn remove_session(&mut self, session_id: SessionId) -> Vec<TerminalId> {
         let mut removed_terminals = Vec::new();
@@ -600,6 +627,41 @@ mod tests {
         assert!(!data.reorder_project(p1, 1));
         assert!(!data.reorder_project(p1, 2));
         assert_eq!(ids(&data), vec![p0, p1, p2]);
+    }
+
+    #[test]
+    fn manual_reorder_session_up_down_and_end() {
+        let mut data = WorkspaceData::default();
+        let pid = data.projects[0].id;
+        let s_old = data.projects[0].sessions[0].id;
+        let s_mid = data.projects[0].add_session(Some("定时查询".into())).id;
+        let s_top = data.projects[0].add_session(Some("任务处理".into())).id;
+        let sids = |d: &WorkspaceData| {
+            d.projects[0]
+                .sessions
+                .iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>()
+        };
+        // add_session inserts at 0, so initial order is [s_top, s_mid, s_old]
+        assert_eq!(sids(&data), vec![s_top, s_mid, s_old]);
+
+        // Move bottom session (s_old) to top
+        assert!(data.reorder_session(pid, s_old, 0));
+        assert_eq!(sids(&data), vec![s_old, s_top, s_mid]);
+
+        // Move s_old to the very end
+        assert!(data.reorder_session(pid, s_old, 3));
+        assert_eq!(sids(&data), vec![s_top, s_mid, s_old]);
+
+        // Move s_top between s_mid and s_old
+        assert!(data.reorder_session(pid, s_top, 2));
+        assert_eq!(sids(&data), vec![s_mid, s_top, s_old]);
+
+        // No-op when dropping on same slot
+        assert!(!data.reorder_session(pid, s_top, 1));
+        assert!(!data.reorder_session(pid, s_top, 2));
+        assert_eq!(sids(&data), vec![s_mid, s_top, s_old]);
     }
 
     #[test]
