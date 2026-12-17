@@ -193,6 +193,8 @@ pub struct WorkspaceData {
     pub active_session_id: Option<SessionId>,
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: f32,
+    #[serde(default = "default_file_tree_width")]
+    pub file_tree_width: f32,
     #[serde(default)]
     pub sidebar_hidden: bool,
     #[serde(default = "default_font_size")]
@@ -207,6 +209,10 @@ pub struct WorkspaceData {
 
 fn default_sidebar_width() -> f32 {
     264.0
+}
+
+fn default_file_tree_width() -> f32 {
+    240.0
 }
 
 fn default_font_size() -> f32 {
@@ -229,6 +235,7 @@ impl Default for WorkspaceData {
             projects: vec![default_project],
             active_session_id,
             sidebar_width: default_sidebar_width(),
+            file_tree_width: default_file_tree_width(),
             sidebar_hidden: false,
             font_size: default_font_size(),
             auto_archive: true,

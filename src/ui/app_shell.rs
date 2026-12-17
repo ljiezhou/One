@@ -31,6 +31,11 @@ pub(crate) enum DragState {
         start_x: f32,
         start_width: f32,
     },
+    FileTree {
+        start_x: f32,
+        start_width: f32,
+        grow_left: bool,
+    },
     Split {
         split_id: SplitId,
         direction: SplitDirection,
@@ -2217,7 +2222,11 @@ impl AppShell {
         } else {
             self.data.sidebar_width
         };
-        let tree_w = if self.file_tree.is_some() { 250.0 } else { 0.0 };
+        let tree_w = if self.file_tree.is_some() {
+            self.data.file_tree_width
+        } else {
+            0.0
+        };
         let ws_w = (self.last_window_size.0 - sidebar_w - tree_w).max(200.0);
         let ws_h = (self.last_window_size.1 - 38.0).max(200.0);
         if let Some((_, session)) = self.data.active_session() {
@@ -2244,6 +2253,21 @@ impl AppShell {
             } => {
                 let dx = f32::from(event.position.x) - start_x;
                 self.data.sidebar_width = (start_width + dx).clamp(190.0, 440.0);
+                self.mark_dirty();
+                cx.notify();
+            }
+            DragState::FileTree {
+                start_x,
+                start_width,
+                grow_left,
+            } => {
+                let dx = f32::from(event.position.x) - start_x;
+                let next = if grow_left {
+                    start_width - dx
+                } else {
+                    start_width + dx
+                };
+                self.data.file_tree_width = next.clamp(180.0, 560.0);
                 self.mark_dirty();
                 cx.notify();
             }

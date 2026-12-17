@@ -60,7 +60,38 @@ impl AppShell {
                         cx,
                     )),
             )
-            .when_some(file_tree_trailing, |el, ft| el.child(ft))
+            .when_some(file_tree_trailing, |el, ft| {
+                let width = self.data.file_tree_width;
+                el.child(
+                    div()
+                        .id("file-tree-resizer-left")
+                        .w(px(5.0))
+                        .h_full()
+                        .flex_shrink_0()
+                        .cursor(CursorStyle::ResizeLeftRight)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |shell, ev: &MouseDownEvent, _, _| {
+                                shell.drag_state = Some(DragState::FileTree {
+                                    start_x: f32::from(ev.position.x),
+                                    start_width: shell.data.file_tree_width,
+                                    grow_left: true,
+                                });
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w(px(1.5))
+                                .h_full()
+                                .bg(self.theme.divider)
+                                .hover(|s| s.bg(self.theme.divider_hover)),
+                        ),
+                )
+                .child(div().w(px(width)).h_full().flex_shrink_0().child(ft))
+            })
             .into_any_element()
     }
 
@@ -149,7 +180,36 @@ impl AppShell {
                                 ),
                         )
                         .when_some(middle_tree, |el, ft| {
-                            el.child(div().h_full().mr(px(4.0)).flex_shrink_0().child(ft))
+                            let width = self.data.file_tree_width;
+                            el.child(div().w(px(width)).h_full().flex_shrink_0().child(ft))
+                                .child(
+                                    div()
+                                        .id("file-tree-resizer-right")
+                                        .w(px(5.0))
+                                        .h_full()
+                                        .flex_shrink_0()
+                                        .cursor(CursorStyle::ResizeLeftRight)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |shell, ev: &MouseDownEvent, _, _| {
+                                                shell.drag_state = Some(DragState::FileTree {
+                                                    start_x: f32::from(ev.position.x),
+                                                    start_width: shell.data.file_tree_width,
+                                                    grow_left: false,
+                                                });
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(1.5))
+                                                .h_full()
+                                                .bg(self.theme.divider)
+                                                .hover(|s| s.bg(self.theme.divider_hover)),
+                                        ),
+                                )
                         })
                         .child(
                             div()

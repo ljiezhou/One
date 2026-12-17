@@ -312,9 +312,7 @@ impl Render for FileTreePanel {
 
         div()
             .id("file-tree-panel")
-            .w(px(240.0))
-            .h_full()
-            .flex_shrink_0()
+            .size_full()
             .rounded(px(6.0))
             .overflow_hidden()
             .bg(self.theme.sidebar_bg)
