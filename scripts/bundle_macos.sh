@@ -76,7 +76,28 @@ cat > "$CONTENTS/Info.plist" <<'EOF'
 </plist>
 EOF
 
-codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+resolve_sign_identity() {
+    if [ -n "${ONE_SIGN_IDENTITY:-}" ]; then
+        echo "$ONE_SIGN_IDENTITY"
+        return
+    fi
+    local valid_ids
+    valid_ids="$(security find-identity -v -p codesigning 2>/dev/null | grep -v 'CSSMERR_' || true)"
+    local picked
+    picked="$(printf '%s\n' "$valid_ids" | awk '/Developer ID Application/ { print $2; exit }')"
+    if [ -z "$picked" ]; then
+        picked="$(printf '%s\n' "$valid_ids" | awk '/Apple Development/ { print $2; exit }')"
+    fi
+    echo "${picked:--}"
+}
+
+SIGN_IDENTITY="$(resolve_sign_identity)"
+if [ "$SIGN_IDENTITY" = "-" ]; then
+    codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+else
+    echo "Signing dev bundle with stable certificate ($SIGN_IDENTITY)..."
+    codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE" || codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+fi
 
 echo "Done! Dev bundle created at: $APP_BUNDLE"
 echo "Run with: open \"$APP_BUNDLE\""

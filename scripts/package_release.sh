@@ -86,7 +86,29 @@ cat > "$STAGE_APP/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-codesign --force --deep --sign - "$STAGE_APP"
+resolve_sign_identity() {
+    if [ -n "${ONE_SIGN_IDENTITY:-}" ]; then
+        echo "$ONE_SIGN_IDENTITY"
+        return
+    fi
+    local valid_ids
+    valid_ids="$(security find-identity -v -p codesigning 2>/dev/null | grep -v 'CSSMERR_' || true)"
+    local picked
+    picked="$(printf '%s\n' "$valid_ids" | awk '/Developer ID Application/ { print $2; exit }')"
+    if [ -z "$picked" ]; then
+        picked="$(printf '%s\n' "$valid_ids" | awk '/Apple Development/ { print $2; exit }')"
+    fi
+    echo "${picked:--}"
+}
+
+SIGN_IDENTITY="$(resolve_sign_identity)"
+if [ "$SIGN_IDENTITY" = "-" ]; then
+    echo "Signing with ad-hoc identity (-)..."
+    codesign --force --deep --sign - "$STAGE_APP"
+else
+    echo "Signing with stable certificate ($SIGN_IDENTITY)..."
+    codesign --force --deep --sign "$SIGN_IDENTITY" "$STAGE_APP"
+fi
 
 echo "[5/5] Installing to ${INSTALL_APP} and creating ${ZIP_PATH}..."
 rm -rf "$INSTALL_APP"
