@@ -3,6 +3,7 @@ name = "one"
 version = "0.1.0"
 edition = "2024"
 description = "High-performance Rust native multi-project, multi-terminal workspace"
+license-file = "LICENSE"
 
 [dependencies]
 gpui = "0.3.0"

@@ -90,3 +90,11 @@ scripts/
 ## 平台
 
 目前只支持 macOS。平台相关代码集中在 `src/terminal/platform.rs` 和 `src/ui/browser_view.rs`，后续计划扩展到 Linux 与 Windows。
+
+## 协议与授权
+
+本项目采用 [PolyForm Noncommercial License 1.0.0](LICENSE)（SPDX: `PolyForm-Noncommercial-1.0.0`）发布：
+
+- **个人自用与非商业用途**：允许免费使用、学习、修改源码及非商业分发（需保留原协议与 `Required Notice` 版权声明）。
+- **商业用途需要授权**：任何商业用途（包括但不限于企业/组织商业使用、商业产品集成、二次打包售卖或对外提供商业服务等）均需提前获得作者的书面商业授权。
+- **商业授权联系**：`chinahbzlj@163.com`（GitHub: [@ljiezhou](https://github.com/ljiezhou)）。
