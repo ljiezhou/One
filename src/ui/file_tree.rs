@@ -797,9 +797,11 @@ impl Render for FileTreePanel {
                             .hover(|s| s.text_color(self.theme.accent))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |_, _, _, cx| {
-                                    cx.stop_propagation();
-                                    cx.emit(FileTreeEvent::RevealInFinder(root_for_open.clone()));
+                                cx.listener(move |_, ev: &gpui::MouseDownEvent, _, cx| {
+                                    if ev.modifiers.platform {
+                                        cx.stop_propagation();
+                                        cx.emit(FileTreeEvent::RevealInFinder(root_for_open.clone()));
+                                    }
                                 }),
                             )
                             .child(root_display),

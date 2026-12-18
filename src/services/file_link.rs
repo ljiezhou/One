@@ -299,6 +299,7 @@ pub fn is_external_only_binary(path: &Path) -> bool {
 
 /// True when `raw` points to a local directory or an unpreviewable binary/Office file
 /// that should open/reveal directly in Finder even when the terminal app enables mouse mode.
+#[allow(dead_code)]
 pub fn is_finder_only_link(raw: &str, base_dir: Option<&Path>) -> bool {
     parse_file_link(raw, base_dir)
         .is_some_and(|t| t.path.is_dir() || is_external_only_binary(&t.path))

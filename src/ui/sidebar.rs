@@ -691,9 +691,11 @@ impl AppShell {
                                                 .hover(|s| s.text_color(self.theme.accent))
                                                 .on_mouse_down(
                                                     MouseButton::Left,
-                                                    cx.listener(move |shell, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        shell.open_project_in_finder(project_id);
+                                                    cx.listener(move |shell, ev: &MouseDownEvent, _, cx| {
+                                                        if ev.modifiers.platform {
+                                                            cx.stop_propagation();
+                                                            shell.open_project_in_finder(project_id);
+                                                        }
                                                     }),
                                                 )
                                                 .child(sp),

@@ -596,22 +596,16 @@ impl TerminalView {
         }
 
         if !force_local_selection && term_mode.intersects(TermMode::MOUSE_MODE) {
-            // In TUI mouse mode (e.g. Codex CLI):
-            // - Left-click on unpreviewable files (.docx/.pdf/.xlsx/.apk...) or directories opens Finder directly
-            // - Cmd+Click on any link handles it in One instead of forwarding to the TUI
-            if event.button == MouseButton::Left {
+            // In TUI mouse mode (e.g. Codex CLI): require Cmd+Click to open links/files so
+            // normal clicks never accidentally open files when focusing back into the terminal.
+            if event.button == MouseButton::Left && event.modifiers.platform {
                 if let Some(link) = self.detect_link_at_pixel(event.position) {
-                    let cwd = self.backend.current_cwd();
-                    if event.modifiers.platform
-                        || file_link::is_finder_only_link(&link.url, cwd.as_deref())
-                    {
-                        cx.emit(TerminalViewEvent::LinkClicked {
-                            url: link.url,
-                            alt_pressed: event.modifiers.alt,
-                        });
-                        cx.stop_propagation();
-                        return;
-                    }
+                    cx.emit(TerminalViewEvent::LinkClicked {
+                        url: link.url,
+                        alt_pressed: event.modifiers.alt,
+                    });
+                    cx.stop_propagation();
+                    return;
                 }
             }
             let display_offset = self.backend.term.lock().grid().display_offset() as i32;
@@ -680,7 +674,11 @@ impl TerminalView {
         }
 
         if !self.dragging_selection {
-            let next_hover = self.detect_link_at_pixel(event.position);
+            let next_hover = if event.modifiers.platform {
+                self.detect_link_at_pixel(event.position)
+            } else {
+                None
+            };
             if self.hovered_link != next_hover {
                 self.hovered_link = next_hover;
                 cx.notify();
@@ -735,7 +733,7 @@ impl TerminalView {
                 dx < 4.0 && dy < 4.0
             });
 
-            if event.button == MouseButton::Left && was_simple_click {
+            if event.button == MouseButton::Left && was_simple_click && event.modifiers.platform {
                 if let Some(link) = self.detect_link_at_pixel(event.position) {
                     self.backend.term.lock().selection = None;
                     cx.emit(TerminalViewEvent::LinkClicked {
