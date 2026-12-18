@@ -178,6 +178,49 @@ impl TerminalView {
         self.backend.write_bytes(bytes);
     }
 
+    pub fn write_raw_input(&self, text: &str, press_enter: bool) {
+        if !text.is_empty() {
+            if text.contains('\n') || text.contains('\r') {
+                self.paste_text(text);
+            } else {
+                self.backend.write_bytes(text.as_bytes().to_vec());
+            }
+        }
+        if press_enter {
+            self.backend.write_bytes(vec![b'\r']);
+        }
+    }
+
+    /// Read up to the last `max_lines` non-empty visible/scrollback lines from the terminal grid.
+    pub fn read_recent_lines(&self, max_lines: usize) -> Vec<String> {
+        let cap = max_lines.clamp(1, 500);
+        let term = self.backend.term.lock();
+        let grid = term.grid();
+        let top = grid.topmost_line().0;
+        let bottom = grid.bottommost_line().0;
+        let start = top.max(bottom.saturating_sub(cap as i32 - 1));
+        let cols = grid.columns();
+
+        let mut out = Vec::new();
+        for line_idx in start..=bottom {
+            let row = &grid[Line(line_idx)];
+            let mut s = String::with_capacity(cols);
+            for col in 0..cols {
+                let cell = &row[Column(col)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                s.push(cell.c);
+            }
+            let trimmed = s.trim_end().to_string();
+            out.push(trimmed);
+        }
+        while out.last().is_some_and(|l| l.is_empty()) {
+            out.pop();
+        }
+        out
+    }
+
     fn track_pasted_images(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
         let mut changed = false;
         for p in paths {

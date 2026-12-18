@@ -3,11 +3,11 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-pub fn workspace_file_path() -> PathBuf {
+pub fn app_data_dir() -> PathBuf {
     if let Ok(custom_dir) = std::env::var("ONE_DATA_DIR") {
         let trimmed = custom_dir.trim();
         if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("workspace.json");
+            return PathBuf::from(trimmed);
         }
     }
     let folder_name = if cfg!(debug_assertions) {
@@ -20,7 +20,11 @@ pub fn workspace_file_path() -> PathBuf {
             .unwrap_or_else(|| PathBuf::from("."))
             .join(".one")
     });
-    base.join(folder_name).join("workspace.json")
+    base.join(folder_name)
+}
+
+pub fn workspace_file_path() -> PathBuf {
+    app_data_dir().join("workspace.json")
 }
 
 pub fn load_workspace() -> WorkspaceData {

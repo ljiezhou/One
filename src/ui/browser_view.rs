@@ -439,3 +439,28 @@ pub fn reveal_local_path(path: &std::path::Path) {
         open_in_system_default(&path.to_string_lossy());
     }
 }
+
+/// Copy a local file or folder as a native macOS file object onto NSPasteboard,
+/// so pasting into Finder copies the file and pasting into WeChat/Feishu sends it as a file attachment.
+pub fn copy_file_to_clipboard(path: &std::path::Path) {
+    #[cfg(target_os = "macos")]
+    {
+        let abs = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let _ = std::process::Command::new("osascript")
+            .args([
+                "-e",
+                "on run argv",
+                "-e",
+                "set the clipboard to (POSIX file (item 1 of argv))",
+                "-e",
+                "end run",
+                "--",
+            ])
+            .arg(&abs)
+            .spawn();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+    }
+}

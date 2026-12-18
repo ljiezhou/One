@@ -11,7 +11,7 @@ use gpui::{
 use unicode_width::UnicodeWidthChar;
 
 use crate::model::TerminalId;
-use crate::services::file_link;
+use crate::services::{file_link, git};
 use crate::ui::browser_view;
 use crate::ui::theme::{Theme, rgb, rgba};
 
@@ -23,6 +23,7 @@ enum PreviewContent {
     Text {
         lines: Arc<Vec<String>>,
         is_markdown: bool,
+        is_diff: bool,
     },
     Image(PathBuf),
     Binary {
@@ -39,6 +40,8 @@ pub struct FilePreviewView {
     pub path: PathBuf,
     line_start: Option<usize>,
     line_end: Option<usize>,
+    diff_mode: bool,
+    git_repo_root: Option<PathBuf>,
     content: PreviewContent,
     scroll_handle: UniformListScrollHandle,
     focus_handle: FocusHandle,
@@ -69,6 +72,7 @@ impl FilePreviewView {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> Self {
+        let git_repo_root = git::find_git_root(&path);
         let content = load_preview_content(&path);
         let scroll_handle = UniformListScrollHandle::new();
         let mut view = Self {
@@ -76,6 +80,8 @@ impl FilePreviewView {
             path,
             line_start,
             line_end,
+            diff_mode: false,
+            git_repo_root,
             content,
             scroll_handle,
             focus_handle: cx.focus_handle(),
@@ -103,7 +109,11 @@ impl FilePreviewView {
         line_end: Option<usize>,
         cx: &mut Context<Self>,
     ) {
-        self.content = load_preview_content(&self.path);
+        self.content = if self.diff_mode {
+            load_diff_content(self.git_repo_root.as_deref(), &self.path)
+        } else {
+            load_preview_content(&self.path)
+        };
         self.selection_anchor = None;
         self.selection_end = None;
         self.dragging = false;
@@ -112,6 +122,34 @@ impl FilePreviewView {
             self.line_end = line_end.or(line_start);
         }
         self.scroll_to_highlight();
+        cx.notify();
+    }
+
+    pub fn set_diff_mode(
+        &mut self,
+        diff_mode: bool,
+        repo_root: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(root) = repo_root {
+            self.git_repo_root = Some(root);
+        } else if self.git_repo_root.is_none() {
+            self.git_repo_root = git::find_git_root(&self.path);
+        }
+        self.diff_mode = diff_mode;
+        self.selection_anchor = None;
+        self.selection_end = None;
+        self.dragging = false;
+        self.content = if self.diff_mode {
+            load_diff_content(self.git_repo_root.as_deref(), &self.path)
+        } else {
+            load_preview_content(&self.path)
+        };
+        if self.diff_mode {
+            self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+        } else {
+            self.scroll_to_highlight();
+        }
         cx.notify();
     }
 
@@ -315,6 +353,30 @@ fn load_preview_content(path: &Path) -> PreviewContent {
     PreviewContent::Text {
         lines: Arc::new(lines),
         is_markdown,
+        is_diff: false,
+    }
+}
+
+fn load_diff_content(repo_root: Option<&Path>, path: &Path) -> PreviewContent {
+    let Some(root) = repo_root
+        .map(Path::to_path_buf)
+        .or_else(|| git::find_git_root(path))
+    else {
+        return PreviewContent::Error("当前文件不在 Git 仓库中".to_string());
+    };
+    match git::git_file_diff(&root, path) {
+        Ok(diff_text) => {
+            let lines: Vec<String> = diff_text
+                .lines()
+                .map(|l| l.replace('\t', "    "))
+                .collect();
+            PreviewContent::Text {
+                lines: Arc::new(lines),
+                is_markdown: false,
+                is_diff: true,
+            }
+        }
+        Err(err) => PreviewContent::Error(err),
     }
 }
 
@@ -370,15 +432,26 @@ impl Render for FilePreviewView {
 
         let is_text = matches!(self.content, PreviewContent::Text { .. });
         let has_selection = self.normalized_selection().is_some();
+        let can_toggle_diff = self.git_repo_root.is_some();
+        let diff_mode = self.diff_mode;
         let line_count_label = match &self.content {
-            PreviewContent::Text { lines, .. } => Some(format!("{} 行", lines.len())),
+            PreviewContent::Text { lines, is_diff, .. } => Some(if *is_diff {
+                format!("Diff · {} 行", lines.len())
+            } else {
+                format!("{} 行", lines.len())
+            }),
             _ => None,
         };
 
         let body = match &self.content {
-            PreviewContent::Text { lines, is_markdown } => {
+            PreviewContent::Text {
+                lines,
+                is_markdown,
+                is_diff,
+            } => {
                 let lines = lines.clone();
                 let is_markdown = *is_markdown;
+                let is_diff = *is_diff;
                 let count = lines.len();
                 let highlight_start = self.line_start;
                 let highlight_end = self.line_end.or(self.line_start);
@@ -387,6 +460,14 @@ impl Render for FilePreviewView {
                 let font_family = self.font_family.clone();
                 let line_h = (font_size * 1.55).round();
                 let highlight_bg = rgba(0x5b82f6, 0.18);
+                let diff_add_bg = rgba(0x22c55e, 0.14);
+                let diff_del_bg = rgba(0xef4444, 0.14);
+                let diff_hunk_bg = rgba(0x60a5fa, 0.14);
+                let diff_add_fg = rgb(0x86efac);
+                let diff_del_fg = rgb(0xfca5a5);
+                let diff_hunk_fg = rgb(0x93c5fd);
+                let diff_add_border = rgb(0x22c55e);
+                let diff_del_border = rgb(0xef4444);
                 let selection_bg = theme.term_selection_bg;
                 let heading_color = rgb(0x7aa2f7);
                 let section_color = rgb(0xbb9af7);
@@ -433,31 +514,88 @@ impl Render for FilePreviewView {
                                             .get(idx)
                                             .cloned()
                                             .unwrap_or_default();
-                                        let is_highlighted = match (highlight_start, highlight_end)
-                                        {
-                                            (Some(s), Some(e)) => line_no >= s && line_no <= e,
-                                            _ => false,
-                                        };
+                                        let is_highlighted = !is_diff
+                                            && match (highlight_start, highlight_end) {
+                                                (Some(s), Some(e)) => line_no >= s && line_no <= e,
+                                                _ => false,
+                                            };
                                         let trimmed = text.trim_start();
-                                        let (line_color, weight) = if is_markdown
-                                            && trimmed.starts_with('#')
-                                        {
-                                            (heading_color, FontWeight::BOLD)
-                                        } else if trimmed.starts_with('[')
-                                            && trimmed.ends_with(']')
-                                        {
-                                            (section_color, FontWeight::SEMIBOLD)
-                                        } else if trimmed.starts_with("//")
-                                            || (!is_markdown && trimmed.starts_with('#'))
-                                        {
-                                            (comment_color, FontWeight::NORMAL)
-                                        } else if is_markdown
-                                            && (trimmed.starts_with("- ")
-                                                || trimmed.starts_with("* "))
-                                        {
-                                            (bullet_color, FontWeight::NORMAL)
+                                        let (row_bg, row_border, line_color, weight) = if is_diff {
+                                            if text.starts_with("+++")
+                                                || text.starts_with("---")
+                                                || text.starts_with("diff --git")
+                                                || text.starts_with("index ")
+                                            {
+                                                (
+                                                    theme.term_bg,
+                                                    theme.term_bg,
+                                                    section_color,
+                                                    FontWeight::SEMIBOLD,
+                                                )
+                                            } else if text.starts_with("@@") {
+                                                (
+                                                    diff_hunk_bg,
+                                                    diff_hunk_fg,
+                                                    diff_hunk_fg,
+                                                    FontWeight::SEMIBOLD,
+                                                )
+                                            } else if text.starts_with('+') {
+                                                (
+                                                    diff_add_bg,
+                                                    diff_add_border,
+                                                    diff_add_fg,
+                                                    FontWeight::NORMAL,
+                                                )
+                                            } else if text.starts_with('-') {
+                                                (
+                                                    diff_del_bg,
+                                                    diff_del_border,
+                                                    diff_del_fg,
+                                                    FontWeight::NORMAL,
+                                                )
+                                            } else {
+                                                (
+                                                    theme.term_bg,
+                                                    theme.term_bg,
+                                                    theme.term_fg,
+                                                    FontWeight::NORMAL,
+                                                )
+                                            }
                                         } else {
-                                            (theme.term_fg, FontWeight::NORMAL)
+                                            let (lc, w) = if is_markdown
+                                                && trimmed.starts_with('#')
+                                            {
+                                                (heading_color, FontWeight::BOLD)
+                                            } else if trimmed.starts_with('[')
+                                                && trimmed.ends_with(']')
+                                            {
+                                                (section_color, FontWeight::SEMIBOLD)
+                                            } else if trimmed.starts_with("//")
+                                                || (!is_markdown && trimmed.starts_with('#'))
+                                            {
+                                                (comment_color, FontWeight::NORMAL)
+                                            } else if is_markdown
+                                                && (trimmed.starts_with("- ")
+                                                    || trimmed.starts_with("* "))
+                                            {
+                                                (bullet_color, FontWeight::NORMAL)
+                                            } else {
+                                                (theme.term_fg, FontWeight::NORMAL)
+                                            };
+                                            (
+                                                if is_highlighted {
+                                                    highlight_bg
+                                                } else {
+                                                    theme.term_bg
+                                                },
+                                                if is_highlighted {
+                                                    theme.accent
+                                                } else {
+                                                    theme.term_bg
+                                                },
+                                                lc,
+                                                w,
+                                            )
                                         };
 
                                         // Compute byte range of selection intersecting this line
@@ -528,17 +666,9 @@ impl Render for FilePreviewView {
                                             .w_full()
                                             .flex()
                                             .items_center()
-                                            .bg(if is_highlighted {
-                                                highlight_bg
-                                            } else {
-                                                theme.term_bg
-                                            })
+                                            .bg(row_bg)
                                             .border_l_2()
-                                            .border_color(if is_highlighted {
-                                                theme.accent
-                                            } else {
-                                                theme.term_bg
-                                            })
+                                            .border_color(row_border)
                                             .font_family(font_family.clone())
                                             .text_size(px(font_size))
                                             .on_mouse_down(
@@ -811,6 +941,44 @@ impl Render for FilePreviewView {
                             .items_center()
                             .gap(px(4.0))
                             .flex_shrink_0()
+                            .when(can_toggle_diff, |el| {
+                                el.child(
+                                    div()
+                                        .id(SharedString::from(format!("fp-diff-toggle-{}", self.id)))
+                                        .px(px(6.0))
+                                        .h(px(22.0))
+                                        .rounded(px(4.0))
+                                        .bg(if diff_mode {
+                                            self.theme.accent_soft
+                                        } else {
+                                            self.theme.project_row_bg
+                                        })
+                                        .hover(|s| s.bg(self.theme.project_row_hover))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(10.5))
+                                        .font_weight(if diff_mode {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if diff_mode {
+                                            self.theme.accent
+                                        } else {
+                                            self.theme.text_secondary
+                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|view, _, _, cx| {
+                                                cx.stop_propagation();
+                                                let next = !view.diff_mode;
+                                                view.set_diff_mode(next, None, cx);
+                                            }),
+                                        )
+                                        .child(if diff_mode { "原文" } else { "Diff" }),
+                                )
+                            })
                             .when(is_text, |el| {
                                 el.child(
                                     div()

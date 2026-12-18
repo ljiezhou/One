@@ -16,6 +16,7 @@ use crate::model::{
 };
 use crate::services::ai_conversations::{self, AiConversationItem, ProjectAiSummary};
 use crate::services::file_link::{self, FileLinkTarget};
+use crate::services::ipc::{self, IpcRequest, IpcServer};
 use crate::services::{git, notify, project_detect};
 use crate::terminal::{TerminalView, TerminalViewEvent};
 use crate::ui::browser_view::{self, BrowserView};
@@ -135,6 +136,7 @@ pub struct AppShell {
     pub(crate) archived_projects_modal: bool,
     pub(crate) expanded_image_sessions: HashSet<SessionId>,
     pub(crate) window_active: bool,
+    pub(crate) ipc_server: Option<IpcServer>,
     focus_handle: FocusHandle,
 }
 
@@ -290,6 +292,7 @@ impl AppShell {
             archived_projects_modal: false,
             expanded_image_sessions: HashSet::new(),
             window_active: true,
+            ipc_server: None,
             focus_handle,
         };
 
@@ -336,12 +339,254 @@ impl AppShell {
 
         shell.refresh_ai_conversations(cx);
         shell.start_background_loops(ui_wakeup_rx, cx);
+        shell.start_ipc_server(window, cx);
         cx.observe_window_activation(window, |shell, window, _| {
             shell.window_active = window.is_window_active();
         })
         .detach();
 
         shell
+    }
+
+    fn start_ipc_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sock_path = ipc::default_socket_path();
+        match IpcServer::start(sock_path) {
+            Ok((server, ipc_rx)) => {
+                self.ipc_server = Some(server);
+                cx.spawn_in(window, async move |this, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(60))
+                            .await;
+                        let mut batch = Vec::new();
+                        while let Ok(env) = ipc_rx.try_recv() {
+                            batch.push(env);
+                        }
+                        if batch.is_empty() {
+                            continue;
+                        }
+                        let ok = this.update_in(cx, |shell, window, cx| {
+                            for env in batch {
+                                let resp = shell.handle_ipc_request(env.request, window, cx);
+                                let _ = env.reply.send(resp);
+                            }
+                        });
+                        if ok.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+            Err(err) => {
+                eprintln!("One IPC socket init skipped: {}", err);
+            }
+        }
+    }
+
+    fn resolve_ipc_terminal(
+        &self,
+        session_id: Option<&str>,
+        terminal_id: Option<&str>,
+    ) -> Result<(SessionId, TerminalId), String> {
+        if let Some(tid_str) = terminal_id {
+            let tid = uuid::Uuid::parse_str(tid_str)
+                .map_err(|_| format!("invalid terminal_id: {}", tid_str))?;
+            for p in &self.data.projects {
+                for s in &p.sessions {
+                    if s.all_terminal_ids().contains(&tid) {
+                        return Ok((s.id, tid));
+                    }
+                }
+            }
+            return Err(format!("terminal not found: {}", tid_str));
+        }
+
+        if let Some(sid_str) = session_id {
+            let sid = uuid::Uuid::parse_str(sid_str)
+                .map_err(|_| format!("invalid session_id: {}", sid_str))?;
+            let (_, session) = self
+                .data
+                .find_session(sid)
+                .ok_or_else(|| format!("session not found: {}", sid_str))?;
+            let tid = session
+                .active_terminal_id()
+                .or_else(|| session.all_terminal_ids().into_iter().next())
+                .ok_or_else(|| "session has no terminal".to_string())?;
+            return Ok((sid, tid));
+        }
+
+        let (_, session) = self
+            .data
+            .active_session()
+            .ok_or_else(|| "no active session".to_string())?;
+        let tid = session
+            .active_terminal_id()
+            .or_else(|| session.all_terminal_ids().into_iter().next())
+            .ok_or_else(|| "active session has no terminal".to_string())?;
+        Ok((session.id, tid))
+    }
+
+    fn handle_ipc_request(
+        &mut self,
+        req: IpcRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> serde_json::Value {
+        use serde_json::json;
+
+        match req {
+            IpcRequest::Ping | IpcRequest::SubscribeEvents => json!({ "ok": true }),
+            IpcRequest::ListProjects { include_archived } => {
+                let active_sid = self.data.active_session_id;
+                let projects: Vec<_> = self
+                    .data
+                    .projects
+                    .iter()
+                    .filter(|p| include_archived || !p.archived)
+                    .map(|p| {
+                        let (ai_state, ai_proc, ai_count) = self.project_ai_state(p.id);
+                        let branch = self.git_branches.get(&p.id).cloned().flatten();
+                        let sessions: Vec<_> = p
+                            .sessions
+                            .iter()
+                            .map(|s| {
+                                let (status, fg_proc) = self.session_status(s.id);
+                                let tids: Vec<String> = s
+                                    .all_terminal_ids()
+                                    .into_iter()
+                                    .map(|id| id.to_string())
+                                    .collect();
+                                json!({
+                                    "session_id": s.id.to_string(),
+                                    "title": s.title,
+                                    "active": active_sid == Some(s.id),
+                                    "status": status.label(),
+                                    "fg_process": fg_proc,
+                                    "active_terminal_id": s.active_terminal_id().map(|id| id.to_string()),
+                                    "terminal_ids": tids,
+                                })
+                            })
+                            .collect();
+                        json!({
+                            "project_id": p.id.to_string(),
+                            "name": p.name,
+                            "root_path": p.root_path.as_ref().map(|r| r.to_string_lossy().into_owned()),
+                            "branch": branch,
+                            "archived": p.archived,
+                            "ai_state": ai_state.label(),
+                            "ai_sample_process": ai_proc,
+                            "ai_count": ai_count,
+                            "sessions": sessions,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "ok": true,
+                    "active_session_id": active_sid.map(|id| id.to_string()),
+                    "socket": self.ipc_server.as_ref().map(|s| s.socket_path().to_string_lossy().into_owned()),
+                    "projects": projects,
+                })
+            }
+            IpcRequest::ReadTerminal {
+                session_id,
+                terminal_id,
+                lines,
+            } => {
+                match self.resolve_ipc_terminal(session_id.as_deref(), terminal_id.as_deref()) {
+                    Ok((sid, tid)) => {
+                        if let Some(view) = self.terminals.get(&tid) {
+                            let content_lines = view.read(cx).read_recent_lines(lines);
+                            let fg = self
+                                .terminal_meta
+                                .get(&tid)
+                                .and_then(|m| m.fg_process.clone());
+                            json!({
+                                "ok": true,
+                                "session_id": sid.to_string(),
+                                "terminal_id": tid.to_string(),
+                                "fg_process": fg,
+                                "lines": content_lines,
+                            })
+                        } else {
+                            json!({
+                                "ok": false,
+                                "error": "terminal not spawned yet (select its session first)",
+                                "session_id": sid.to_string(),
+                                "terminal_id": tid.to_string(),
+                            })
+                        }
+                    }
+                    Err(e) => json!({ "ok": false, "error": e }),
+                }
+            }
+            IpcRequest::SendInput {
+                session_id,
+                terminal_id,
+                text,
+                enter,
+            } => {
+                match self.resolve_ipc_terminal(session_id.as_deref(), terminal_id.as_deref()) {
+                    Ok((sid, tid)) => {
+                        if !self.terminals.contains_key(&tid) {
+                            self.select_session(sid, window, cx);
+                        }
+                        if let Some(view) = self.terminals.get(&tid).cloned() {
+                            view.read(cx).write_raw_input(&text, enter);
+                            json!({
+                                "ok": true,
+                                "session_id": sid.to_string(),
+                                "terminal_id": tid.to_string(),
+                            })
+                        } else {
+                            json!({ "ok": false, "error": "failed to access terminal" })
+                        }
+                    }
+                    Err(e) => json!({ "ok": false, "error": e }),
+                }
+            }
+            IpcRequest::OpenPath { path } => {
+                let raw = path.trim();
+                if raw.is_empty() {
+                    return json!({ "ok": false, "error": "path is empty" });
+                }
+                let expanded = if let Some(rest) = raw.strip_prefix("~/") {
+                    dirs::home_dir()
+                        .map(|h| h.join(rest))
+                        .unwrap_or_else(|| PathBuf::from(raw))
+                } else {
+                    PathBuf::from(raw)
+                };
+                if !expanded.exists() {
+                    return json!({
+                        "ok": false,
+                        "error": format!("path does not exist: {}", expanded.display()),
+                    });
+                }
+                let dir = if expanded.is_dir() {
+                    expanded
+                } else {
+                    expanded
+                        .parent()
+                        .map(PathBuf::from)
+                        .unwrap_or(expanded)
+                };
+                let (pid, sid) = self.data.add_or_focus_project(dir.clone());
+                self.git_branches
+                    .insert(pid, git::detect_git_branch(&dir));
+                self.ensure_active_session_terminals(window, cx);
+                self.focus_active_terminal(window, cx);
+                self.refresh_ai_conversations(cx);
+                self.mark_dirty();
+                cx.notify();
+                json!({
+                    "ok": true,
+                    "project_id": pid.to_string(),
+                    "session_id": sid.to_string(),
+                    "path": dir.to_string_lossy().into_owned(),
+                })
+            }
+        }
     }
 
     fn start_background_loops(
@@ -516,6 +761,18 @@ impl AppShell {
                                     .unwrap_or_else(|| {
                                         ("工作区".to_string(), "会话".to_string(), false)
                                     });
+                                if let Some(ref ipc_server) = shell.ipc_server {
+                                    ipc_server.broadcast_event(serde_json::json!({
+                                        "event": "ai_attention",
+                                        "tag": tag,
+                                        "message": body,
+                                        "project_name": proj_name,
+                                        "session_title": sess_title,
+                                        "terminal_id": id.to_string(),
+                                        "process": ai_proc,
+                                        "timestamp": ipc::now_unix_secs(),
+                                    }));
+                                }
                                 if shell.data.notify_on_complete
                                     && !proj_muted
                                     && !is_watched_in_foreground
@@ -1283,8 +1540,8 @@ impl AppShell {
         }
 
         let theme = self.theme.clone();
-        let panel = cx.new(|_| {
-            let mut p = FileTreePanel::new(project_id, name, root, theme);
+        let panel = cx.new(|cx| {
+            let mut p = FileTreePanel::new(project_id, name, root, theme, cx);
             if let Some(ref preview) = preview_path {
                 p.reveal_path(preview);
             }
@@ -1307,6 +1564,25 @@ impl AppShell {
                             window,
                             cx,
                         );
+                        if let Some(view) = shell.active_preview_entity() {
+                            view.update(cx, |v, cx| v.set_diff_mode(false, None, cx));
+                        }
+                    }
+                }
+                FileTreeEvent::OpenDiff { repo_root, path } => {
+                    shell.open_file_in_preview_pane(
+                        FileLinkTarget {
+                            path: path.clone(),
+                            line_start: None,
+                            line_end: None,
+                        },
+                        window,
+                        cx,
+                    );
+                    if let Some(view) = shell.active_preview_entity() {
+                        view.update(cx, |v, cx| {
+                            v.set_diff_mode(true, Some(repo_root.clone()), cx);
+                        });
                     }
                 }
                 FileTreeEvent::RevealInFinder(path) => {
@@ -1322,6 +1598,29 @@ impl AppShell {
         self.file_tree = Some(panel);
         self._file_tree_sub = Some(sub);
         cx.notify();
+    }
+
+    pub(crate) fn active_preview_entity(&self) -> Option<Entity<FilePreviewView>> {
+        let (_, session) = self.data.active_session()?;
+        if let Some(pane) = session.layout.pane(session.focused_pane_id) {
+            if let Some(tab) = pane.active_tab() {
+                if matches!(tab.kind, TabKind::FilePreview { .. }) {
+                    if let Some(v) = self.previews.get(&tab.id) {
+                        return Some(v.clone());
+                    }
+                }
+            }
+        }
+        for pane in session.layout.all_panes() {
+            if let Some(tab) = pane.active_tab() {
+                if matches!(tab.kind, TabKind::FilePreview { .. }) {
+                    if let Some(v) = self.previews.get(&tab.id) {
+                        return Some(v.clone());
+                    }
+                }
+            }
+        }
+        None
     }
 
     pub(crate) fn active_preview_file_path(&self) -> Option<PathBuf> {
