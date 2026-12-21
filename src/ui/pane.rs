@@ -153,13 +153,15 @@ impl AppShell {
                     .when_some(agent_spec, |el, spec| {
                         el.child(
                             div()
-                                .px(px(4.5))
-                                .py(px(0.5))
-                                .rounded(px(3.5))
+                                .px(px(5.5))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
                                 .flex_shrink_0()
-                                .bg(rgba(spec.color_hex, 0.16))
-                                .text_size(px(9.5))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .bg(rgba(spec.color_hex, 0.24))
+                                .border_1()
+                                .border_color(rgba(spec.color_hex, 0.62))
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(spec.color_hex))
                                 .child(spec.label),
                         )

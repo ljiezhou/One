@@ -14,19 +14,19 @@ pub const BUILTIN_AGENTS: &[AgentSpec] = &[
     AgentSpec {
         id: "agy",
         label: "AGY",
-        color_hex: 0x60a5fa,
+        color_hex: 0x38bdf8,
         process_patterns: &["agy", "antigravity"],
     },
     AgentSpec {
         id: "codex",
         label: "Codex",
-        color_hex: 0x10b981,
+        color_hex: 0xc084fc,
         process_patterns: &["codex"],
     },
     AgentSpec {
         id: "claude",
         label: "Claude",
-        color_hex: 0xf59e0b,
+        color_hex: 0xfb923c,
         process_patterns: &["claude"],
     },
     AgentSpec {
@@ -38,13 +38,13 @@ pub const BUILTIN_AGENTS: &[AgentSpec] = &[
     AgentSpec {
         id: "cursor",
         label: "Cursor",
-        color_hex: 0x06b6d4,
+        color_hex: 0x2dd4bf,
         process_patterns: &["cursor-agent"],
     },
     AgentSpec {
         id: "opencode",
         label: "OpenCode",
-        color_hex: 0xc084fc,
+        color_hex: 0x34d399,
         process_patterns: &["opencode"],
     },
     AgentSpec {
@@ -56,7 +56,7 @@ pub const BUILTIN_AGENTS: &[AgentSpec] = &[
     AgentSpec {
         id: "qwen",
         label: "Qwen",
-        color_hex: 0x14b8a6,
+        color_hex: 0x60a5fa,
         process_patterns: &["qwen"],
     },
 ];
