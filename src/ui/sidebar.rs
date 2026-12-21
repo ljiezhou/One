@@ -227,13 +227,18 @@ impl AppShell {
                             let is_active = active_session_id == Some(sid);
                             let is_renaming = renaming_target == Some(RenameTarget::Session(sid));
                             let (status, fg_proc) = self.session_status(sid);
+                            let session_agents = self.session_agents(sid);
                             let status_color = self.status_color(status);
                             let rel_time = WorkspaceData::format_relative_time(session.last_active_at);
                             let term_count = session.layout.terminal_count();
                             let pane_count = session.layout.pane_count();
-                            let subtitle = match fg_proc {
-                                Some(proc_name) => format!("{} · {}", status.label(), proc_name),
-                                None => status.label().to_string(),
+                            let subtitle = if !session_agents.is_empty() {
+                                status.label().to_string()
+                            } else {
+                                match fg_proc {
+                                    Some(proc_name) => format!("{} · {}", status.label(), proc_name),
+                                    None => status.label().to_string(),
+                                }
                             };
                             let session_images: Vec<(TerminalId, PathBuf)> = session
                                 .all_terminal_ids()
@@ -477,12 +482,30 @@ impl AppShell {
                                             div()
                                                 .flex_1()
                                                 .min_w(px(0.0))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
                                                 .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_ellipsis()
-                                                .text_size(px(11.0))
-                                                .text_color(self.theme.text_muted)
-                                                .child(subtitle),
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .whitespace_nowrap()
+                                                        .text_size(px(11.0))
+                                                        .text_color(self.theme.text_muted)
+                                                        .child(subtitle),
+                                                )
+                                                .children(session_agents.into_iter().map(|spec| {
+                                                    div()
+                                                        .px(px(4.5))
+                                                        .py(px(0.5))
+                                                        .rounded(px(3.5))
+                                                        .flex_shrink_0()
+                                                        .bg(rgba(spec.color_hex, 0.16))
+                                                        .text_size(px(9.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(spec.color_hex))
+                                                        .child(spec.label)
+                                                })),
                                         )
                                         .when(!badge_text.is_empty(), |el| {
                                             el.child(

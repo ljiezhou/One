@@ -4,6 +4,7 @@ use gpui::{
 };
 
 use crate::model::{DockZone, Pane, PaneId, SplitDirection, TerminalId};
+use crate::services::agents;
 use crate::ui::app_shell::{AppShell, render_split_h_icon, render_split_v_icon};
 use crate::ui::theme::{Theme, rgb, rgba};
 
@@ -71,20 +72,30 @@ impl AppShell {
                 } else {
                     self.status_color(status)
                 };
-                let title = tab.display_title().to_string();
-                let drag_title = title.clone();
+                let agent_spec = self.terminal_agent(tab);
+                let raw_title = tab.display_title().to_string();
+                let title = if let Some(spec) = agent_spec {
+                    agents::strip_leading_agent_prefix(&raw_title, spec).to_string()
+                } else {
+                    raw_title
+                };
+                let drag_title = if let Some(spec) = agent_spec {
+                    format!("{} · {}", spec.label, title)
+                } else {
+                    title.clone()
+                };
                 let drag_theme = preview_theme.clone();
 
                 div()
                     .id(SharedString::from(format!("tab-{}", tab_id)))
                     .h(px(24.0))
-                    .max_w(px(180.0))
+                    .max_w(px(230.0))
                     .px(px(8.0))
                     .rounded(px(5.0))
                     .cursor(CursorStyle::PointingHand)
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(5.0))
                     .bg(if is_active_tab {
                         self.theme.tab_active_bg
                     } else {
@@ -139,6 +150,20 @@ impl AppShell {
                             .flex_shrink_0()
                             .bg(dot_color),
                     )
+                    .when_some(agent_spec, |el, spec| {
+                        el.child(
+                            div()
+                                .px(px(4.5))
+                                .py(px(0.5))
+                                .rounded(px(3.5))
+                                .flex_shrink_0()
+                                .bg(rgba(spec.color_hex, 0.16))
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(spec.color_hex))
+                                .child(spec.label),
+                        )
+                    })
                     .child(
                         div()
                             .flex_1()

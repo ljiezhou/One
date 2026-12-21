@@ -1,3 +1,4 @@
+pub mod agents;
 pub mod ai_conversations;
 pub mod file_link;
 pub mod git;

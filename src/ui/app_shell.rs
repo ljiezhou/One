@@ -14,6 +14,7 @@ use crate::model::{
     DockZone, LinkOpenMode, NavDirection, Pane, PaneId, ProjectId, SessionId, SplitDirection,
     SplitId, SplitNode, TabKind, TerminalId, TerminalStatus, TerminalTab, WorkspaceData,
 };
+use crate::services::agents::{self, AgentSpec};
 use crate::services::ai_conversations::{self, AiConversationItem, ProjectAiSummary};
 use crate::services::file_link::{self, FileLinkTarget};
 use crate::services::ipc::{self, IpcRequest, IpcServer};
@@ -98,10 +99,7 @@ impl ProjectAiState {
 }
 
 pub(crate) fn is_ai_process(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    ["agy", "codex", "claude", "gemini", "aider", "cursor-agent", "opencode", "qwen"]
-        .iter()
-        .any(|k| n.contains(k))
+    agents::is_known_agent(name)
 }
 
 pub struct AppShell {
@@ -2595,6 +2593,42 @@ impl AppShell {
             }
         }
         (TerminalStatus::aggregate(statuses), fg)
+    }
+
+    pub(crate) fn terminal_agent(&self, tab: &TerminalTab) -> Option<&'static AgentSpec> {
+        if tab.is_browser() || tab.is_file_preview() {
+            return None;
+        }
+        if let Some(meta) = self.terminal_meta.get(&tab.id) {
+            if let Some(ref fg) = meta.fg_process {
+                if let Some(spec) = agents::detect_agent_from_process(fg) {
+                    return Some(spec);
+                }
+            }
+        }
+        if let Some(ref cmd) = tab.resume_command {
+            if let Some(spec) = agents::detect_agent_from_resume_cmd(cmd) {
+                return Some(spec);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn session_agents(&self, session_id: SessionId) -> Vec<&'static AgentSpec> {
+        let Some((_, session)) = self.data.find_session(session_id) else {
+            return Vec::new();
+        };
+        let mut found: Vec<&'static AgentSpec> = Vec::new();
+        for pane in session.layout.all_panes() {
+            for tab in &pane.tabs {
+                if let Some(spec) = self.terminal_agent(tab) {
+                    if !found.iter().any(|existing| existing.id == spec.id) {
+                        found.push(spec);
+                    }
+                }
+            }
+        }
+        found
     }
 
     pub(crate) fn terminal_status(&self, terminal_id: TerminalId) -> TerminalStatus {
