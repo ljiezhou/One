@@ -57,6 +57,9 @@ pub(crate) struct RuntimeTerminalMeta {
     pub shell_idle_ticks: u16,
     pub ai_notified_idle: bool,
     pub ai_notified_attention: bool,
+    /// True when an AI conversation finished while not actively watched in foreground;
+    /// cleared to false (read) when the user clicks the session/tab/terminal.
+    pub unread_completed: bool,
 }
 
 impl Default for RuntimeTerminalMeta {
@@ -70,6 +73,7 @@ impl Default for RuntimeTerminalMeta {
             shell_idle_ticks: 0,
             ai_notified_idle: false,
             ai_notified_attention: false,
+            unread_completed: false,
         }
     }
 }
@@ -740,6 +744,10 @@ impl AppShell {
                                 prev.ai_idle_ticks = 0;
                                 if prev.ai_active_ticks >= 4 {
                                     prev.ai_notified_idle = false;
+                                    if prev.unread_completed {
+                                        prev.unread_completed = false;
+                                        ui_changed = true;
+                                    }
                                 }
                             } else if prev.ai_active_ticks >= 4 && !prev.ai_notified_idle {
                                 prev.ai_idle_ticks = prev.ai_idle_ticks.saturating_add(1);
@@ -755,6 +763,10 @@ impl AppShell {
                             }
 
                             if let Some((tag, body)) = trigger {
+                                if !is_watched_in_foreground && !prev.unread_completed {
+                                    prev.unread_completed = true;
+                                    ui_changed = true;
+                                }
                                 let (proj_name, sess_title, proj_muted) = owner_info
                                     .unwrap_or_else(|| {
                                         ("工作区".to_string(), "会话".to_string(), false)
@@ -1074,6 +1086,10 @@ impl AppShell {
         if let Some(meta) = self.terminal_meta.get_mut(&terminal_id) {
             if meta.status == TerminalStatus::Attention {
                 meta.status = TerminalStatus::Idle;
+                changed = true;
+            }
+            if meta.unread_completed {
+                meta.unread_completed = false;
                 changed = true;
             }
         }
@@ -2056,8 +2072,17 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         self.data.active_session_id = Some(session_id);
-        if let Some(s) = self.data.find_session_mut(session_id) {
+        let session_tids: Vec<TerminalId> = if let Some(s) = self.data.find_session_mut(session_id) {
             s.touch();
+            s.all_terminal_ids()
+        } else {
+            Vec::new()
+        };
+        // Mark all completed conversations in this session as read once clicked
+        for tid in session_tids {
+            if let Some(meta) = self.terminal_meta.get_mut(&tid) {
+                meta.unread_completed = false;
+            }
         }
         self.ensure_active_session_terminals(window, cx);
         // Flush any output accumulated while session was in background
@@ -2338,12 +2363,19 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut selected_tid = None;
         if let Some(session) = self.data.active_session_mut() {
             session.focused_pane_id = pane_id;
             if let Some(pane) = session.layout.pane_mut(pane_id) {
                 pane.select_tab(tab_idx);
+                selected_tid = pane.active_tab().map(|t| t.id);
             }
             session.touch();
+        }
+        if let Some(tid) = selected_tid {
+            if let Some(meta) = self.terminal_meta.get_mut(&tid) {
+                meta.unread_completed = false;
+            }
         }
         self.ensure_active_session_terminals(window, cx);
         self.focus_active_terminal(window, cx);
@@ -2629,6 +2661,33 @@ impl AppShell {
             }
         }
         found
+    }
+
+    pub(crate) fn terminal_unread_completed(&self, terminal_id: TerminalId) -> bool {
+        self.terminal_meta
+            .get(&terminal_id)
+            .is_some_and(|m| m.unread_completed)
+    }
+
+    pub(crate) fn session_has_unread_completed(&self, session_id: SessionId) -> bool {
+        let Some((_, session)) = self.data.find_session(session_id) else {
+            return false;
+        };
+        session
+            .all_terminal_ids()
+            .into_iter()
+            .any(|tid| self.terminal_unread_completed(tid))
+    }
+
+    pub(crate) fn project_unread_completed_count(&self, project_id: ProjectId) -> usize {
+        let Some(project) = self.data.projects.iter().find(|p| p.id == project_id) else {
+            return 0;
+        };
+        project
+            .sessions
+            .iter()
+            .filter(|s| self.session_has_unread_completed(s.id))
+            .count()
     }
 
     pub(crate) fn terminal_status(&self, terminal_id: TerminalId) -> TerminalStatus {

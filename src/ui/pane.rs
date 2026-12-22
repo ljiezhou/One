@@ -65,6 +65,8 @@ impl AppShell {
                 let is_browser = tab.is_browser();
                 let is_preview = tab.is_file_preview();
                 let status = self.terminal_status(tab_id);
+                let is_unread_completed =
+                    !is_browser && !is_preview && self.terminal_unread_completed(tab_id);
                 let dot_color = if is_browser {
                     self.theme.accent
                 } else if is_preview {
@@ -142,14 +144,28 @@ impl AppShell {
                     .on_click(cx.listener(move |shell, _: &ClickEvent, window, cx| {
                         shell.select_tab(pane_id, idx, window, cx);
                     }))
-                    .child(
+                    .child(if is_unread_completed {
+                        div()
+                            .w(px(13.0))
+                            .h(px(13.0))
+                            .rounded(px(99.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(rgb(0x22c55e))
+                            .text_size(px(8.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(0xffffff))
+                            .child("✓")
+                    } else {
                         div()
                             .w(px(6.0))
                             .h(px(6.0))
                             .rounded(px(99.0))
                             .flex_shrink_0()
-                            .bg(dot_color),
-                    )
+                            .bg(dot_color)
+                    })
                     .when_some(agent_spec, |el, spec| {
                         el.child(
                             div()

@@ -198,6 +198,7 @@ impl AppShell {
                     .map(|s| s.total())
                     .unwrap_or(0);
                 let (ai_state, ai_count, ai_sample) = self.project_ai_state(project_id);
+                let unread_completed_count = self.project_unread_completed_count(project_id);
                 let (ai_state_fg, ai_state_bg) = match ai_state {
                     ProjectAiState::Attention => {
                         (self.theme.status_attention, rgba(0xf59e0b, 0.14))
@@ -228,6 +229,7 @@ impl AppShell {
                             let is_renaming = renaming_target == Some(RenameTarget::Session(sid));
                             let (status, fg_proc) = self.session_status(sid);
                             let session_agents = self.session_agents(sid);
+                            let is_unread_completed = self.session_has_unread_completed(sid);
                             let status_color = self.status_color(status);
                             let rel_time = WorkspaceData::format_relative_time(session.last_active_at);
                             let term_count = session.layout.terminal_count();
@@ -309,6 +311,8 @@ impl AppShell {
                                 .border_1()
                                 .border_color(if is_active {
                                     self.theme.border_focused
+                                } else if is_unread_completed {
+                                    rgba(0x22c55e, 0.58)
                                 } else {
                                     self.theme.border
                                 })
@@ -347,14 +351,28 @@ impl AppShell {
                                                 .gap(px(7.0))
                                                 .flex_1()
                                                 .min_w(px(0.0))
-                                                .child(
+                                                .child(if is_unread_completed {
+                                                    div()
+                                                        .w(px(14.0))
+                                                        .h(px(14.0))
+                                                        .rounded(px(99.0))
+                                                        .flex_shrink_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .bg(rgb(0x22c55e))
+                                                        .text_size(px(9.5))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(rgb(0xffffff))
+                                                        .child("✓")
+                                                } else {
                                                     div()
                                                         .w(px(7.0))
                                                         .h(px(7.0))
                                                         .rounded(px(99.0))
                                                         .flex_shrink_0()
-                                                        .bg(status_color),
-                                                )
+                                                        .bg(status_color)
+                                                })
                                                 .child(if is_renaming {
                                                     div()
                                                         .flex_1()
@@ -371,12 +389,12 @@ impl AppShell {
                                                         .whitespace_nowrap()
                                                         .text_ellipsis()
                                                         .text_size(px(11.5))
-                                                        .font_weight(if is_active {
-                                                            FontWeight::MEDIUM
+                                                        .font_weight(if is_active || is_unread_completed {
+                                                            FontWeight::SEMIBOLD
                                                         } else {
                                                             FontWeight::NORMAL
                                                         })
-                                                        .text_color(if is_active {
+                                                        .text_color(if is_active || is_unread_completed {
                                                             self.theme.text_primary
                                                         } else {
                                                             self.theme.text_secondary
@@ -410,6 +428,21 @@ impl AppShell {
                                                 .items_center()
                                                 .gap(px(4.0))
                                                 .flex_shrink_0()
+                                                .when(is_unread_completed, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .px(px(5.0))
+                                                            .py(px(1.0))
+                                                            .rounded(px(99.0))
+                                                            .bg(rgba(0x22c55e, 0.22))
+                                                            .border_1()
+                                                            .border_color(rgba(0x22c55e, 0.60))
+                                                            .text_size(px(9.0))
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(rgb(0x4ade80))
+                                                            .child("✓ 未读"),
+                                                    )
+                                                })
                                                 .child(
                                                     div()
                                                         .text_size(px(10.5))
@@ -682,6 +715,21 @@ impl AppShell {
                                             )
                                             .child(ai_state_label),
                                     )
+                                    .when(unread_completed_count > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(5.0))
+                                                .rounded(px(99.0))
+                                                .bg(rgba(0x22c55e, 0.22))
+                                                .border_1()
+                                                .border_color(rgba(0x22c55e, 0.58))
+                                                .text_size(px(9.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(0x4ade80))
+                                                .child(format!("✓ {}", unread_completed_count)),
+                                        )
+                                    })
                                     .when_some(branch.clone(), |el, br| {
                                         el.child(
                                             div()
