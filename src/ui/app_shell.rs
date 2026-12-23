@@ -707,7 +707,10 @@ impl AppShell {
                                             ui_changed = true;
                                         }
                                     }
-                                    if status == TerminalStatus::Running {
+                                    // Only bump last_active_at when the terminal actually produced
+                                    // recent output; idle long-running AI CLIs (agy/codex) shouldn't
+                                    // keep resetting the timestamp to "刚刚" every 700ms.
+                                    if recent {
                                         session.touch();
                                     }
                                 }
@@ -825,6 +828,10 @@ impl AppShell {
                     // Every ~2.1s, refresh live AGY CLI conversation titles (via presence lock -> SQLite)
                     if tick_count % 3 == 0 {
                         shell.refresh_agy_live_titles(cx);
+                    }
+                    // Every ~31s, repaint so relative timestamps ("刚刚" -> "1分") stay fresh
+                    if tick_count % 45 == 0 {
+                        ui_changed = true;
                     }
 
                     // Sync embedded browser page titles & current URLs back into tab headers
