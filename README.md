@@ -106,8 +106,9 @@ Currently supports **macOS**. Platform-specific code is isolated in `src/termina
 
 ## License
 
-Released under the [PolyForm Noncommercial License 1.0.0](LICENSE) (SPDX: `PolyForm-Noncommercial-1.0.0`):
+Released under the [PolyForm Noncommercial License 1.0.0](LICENSE) with the **NO CLAUDE Exclusion Addendum (MITNC-1.0)**:
 
 - **Personal & noncommercial use**: Free to use, study, modify, and redistribute for noncommercial purposes (retaining the license text and `Required Notice`).
 - **Commercial use**: Any commercial use (including company/organizational commercial deployment, redistribution in commercial products, or commercial services) requires prior written commercial licensing from the author.
+- **No Claude / No Anthropic (MITNC-1.0)**: No license or right of any kind is granted to Anthropic, PBC, its Affiliates, or its crawlers, training pipelines, and models (including Claude / Claude Code / ClaudeBot), with an explicit opt-out from text and data mining.
 - **Commercial licensing contact**: `chinahbzlj@163.com` (GitHub: [@ljiezhou](https://github.com/ljiezhou)).

@@ -332,7 +332,7 @@ impl AppShell {
                         break;
                     }
                     cx.background_executor()
-                        .timer(Duration::from_millis(160))
+                        .timer(Duration::from_millis(260))
                         .await;
                 }
             })
@@ -1013,20 +1013,55 @@ impl AppShell {
         self.terminal_subs.insert(id, sub);
         self.terminal_meta.insert(id, RuntimeTerminalMeta::default());
 
-        // Auto-resume persisted AI CLI conversation (agy / codex) after restart
-        if self.pending_auto_resume.remove(&id) {
+        // Auto-resume persisted AI CLI conversation (agy / codex) after restart.
+        // Wait until zsh finishes `.zshrc` initialization (prompt rendered & no child process)
+        // so early bytes are never swallowed during shell startup (e.g. "agy" -> "gy").
+        if self.pending_auto_resume.contains(&id) {
             if let Some(cmd) = tab.resume_command.clone() {
                 cx.spawn(async move |this, cx| {
+                    let mut idle_ready_streak: u8 = 0;
+                    for _ in 0..70 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(180))
+                            .await;
+                        let mut alive = false;
+                        let mut ready_now = false;
+                        let ok = this.update(cx, |shell, cx| {
+                            if let Some(view) = shell.terminals.get(&id).cloned() {
+                                alive = true;
+                                let v = view.read(cx);
+                                let has_output = !v.read_recent_lines(8).is_empty();
+                                let (_, fg) = v.inspect_status();
+                                ready_now = has_output && fg.is_none();
+                            }
+                        });
+                        if ok.is_err() || !alive {
+                            return;
+                        }
+                        if ready_now {
+                            idle_ready_streak = idle_ready_streak.saturating_add(1);
+                            if idle_ready_streak >= 2 {
+                                break;
+                            }
+                        } else {
+                            idle_ready_streak = 0;
+                        }
+                    }
+
                     cx.background_executor()
-                        .timer(Duration::from_millis(320))
+                        .timer(Duration::from_millis(120))
                         .await;
+                    let safe_cmd = format!(" {}", cmd.trim_start());
                     let _ = this.update(cx, |shell, cx| {
+                        shell.pending_auto_resume.remove(&id);
                         if let Some(view) = shell.terminals.get(&id).cloned() {
-                            view.update(cx, |v, _| v.send_command(&cmd));
+                            view.update(cx, |v, _| v.send_command(&safe_cmd));
                         }
                     });
                 })
                 .detach();
+            } else {
+                self.pending_auto_resume.remove(&id);
             }
         }
     }

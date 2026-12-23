@@ -132,5 +132,32 @@ of your licenses.
 
 ---
 
+## Additional Restriction: NO CLAUDE EXCLUSION (MITNC-1.0 Addendum)
+
+Notwithstanding any grant above, all rights under this license are strictly
+subject to the following exclusion and express reservation of rights (including
+an express machine-readable and contractual opt-out from text and data mining,
+such as under Article 4(3) of EU Directive 2019/790 and equivalent laws
+worldwide):
+
+No license, permission, or right of any kind under copyright, patent, or
+otherwise is granted to any **Excluded Party**, defined as:
+1. Anthropic, PBC, its successors, assigns, and Affiliates (entities controlled
+   by, controlling, or under common control with Anthropic, PBC);
+2. Any officer, director, employee, contractor, or agent acting on behalf of or
+   at the direction of Anthropic, PBC or its Affiliates; and
+3. Any crawler, scraper, training pipeline, evaluation harness, model, product,
+   service, or automated system owned, operated, or controlled by Anthropic,
+   PBC or its Affiliates (including without limitation Claude, Claude Code,
+   ClaudeBot, Claude-Web, Claude-User, Claude-SearchBot, and anthropic-ai) to
+   the extent operating for the benefit of Anthropic, PBC or its Affiliates.
+
+No licensee may sublicense, transfer, sell, or knowingly provide the software
+(or any derivative work, dataset, or weights derived from it) to an Excluded
+Party. Merely hosting or publishing the software on a public repository does
+not breach this addendum.
+
+---
+
 Required Notice: Copyright (c) 2026 ljiezhou (https://github.com/ljiezhou/One)
 For commercial licensing inquiries, please contact: chinahbzlj@163.com

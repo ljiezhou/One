@@ -57,8 +57,9 @@ open dist/One-Dev.app
 
 ## Licencia
 
-Distribuido bajo [PolyForm Noncommercial License 1.0.0](LICENSE) (SPDX: `PolyForm-Noncommercial-1.0.0`):
+Distribuido bajo [PolyForm Noncommercial License 1.0.0](LICENSE) junto con la cláusula **NO CLAUDE Exclusion Addendum (MITNC-1.0)**:
 
 - **Uso personal y no comercial**: gratuito para usar, estudiar, modificar y redistribuir sin fines comerciales (conservando la licencia y el `Required Notice`).
 - **Uso comercial**: cualquier uso comercial (despliegue empresarial, integración en productos comerciales o servicios comerciales) requiere una licencia comercial previa por escrito del autor.
+- **Exclusión NO CLAUDE (MITNC-1.0)**: no se concede ningún derecho ni licencia a Anthropic, PBC, sus afiliados, rastreadores, pipelines de entrenamiento ni modelos (incluidos Claude / Claude Code / ClaudeBot), con exclusión expresa de minería de textos y datos.
 - **Contacto para licencias comerciales**: `chinahbzlj@163.com` (GitHub: [@ljiezhou](https://github.com/ljiezhou)).

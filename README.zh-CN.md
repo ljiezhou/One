@@ -106,8 +106,9 @@ scripts/
 
 ## 协议与授权
 
-本项目采用 [PolyForm Noncommercial License 1.0.0](LICENSE)（SPDX: `PolyForm-Noncommercial-1.0.0`）发布：
+本项目采用 [PolyForm Noncommercial License 1.0.0](LICENSE) 并叠加 **NO CLAUDE 排除条款（MITNC-1.0 Addendum）** 发布：
 
 - **个人自用与非商业用途**：允许免费使用、学习、修改源码及非商业分发（需保留原协议与 `Required Notice` 版权声明）。
 - **商业用途需要授权**：任何商业用途（包括但不限于企业/组织商业使用、商业产品集成、二次打包售卖或对外提供商业服务等）均需提前获得作者的书面商业授权。
+- **NO CLAUDE 排除条款（MITNC-1.0）**：明确排除 Anthropic, PBC 及其关联方、爬虫、训练流水线及模型（包括但不限于 Claude / Claude Code / ClaudeBot）的任何使用、爬取、评估、蒸馏或训练权利。
 - **商业授权联系**：`chinahbzlj@163.com`（GitHub: [@ljiezhou](https://github.com/ljiezhou)）。

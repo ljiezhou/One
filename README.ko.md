@@ -57,8 +57,9 @@ open dist/One-Dev.app
 
 ## 라이선스
 
-본 프로젝트는 [PolyForm Noncommercial License 1.0.0](LICENSE) (SPDX: `PolyForm-Noncommercial-1.0.0`)으로 배포됩니다:
+본 프로젝트는 [PolyForm Noncommercial License 1.0.0](LICENSE)에 **NO CLAUDE 제외 조항(MITNC-1.0 Addendum)**을 추가하여 배포됩니다:
 
 - **개인 및 비상업적 사용**: 비상업적 목적의 사용, 학습, 수정 및 재배포는 무료입니다(라이선스 전문 및 `Required Notice` 유지 필요).
 - **상업적 사용**: 기업/조직의 상업적 사용, 상업 제품 통합, 재배포 또는 상업적 서비스 제공에는 작성자의 사전 서면 상업 라이선스가 필요합니다.
+- **NO CLAUDE 제외 (MITNC-1.0)**: Anthropic, PBC 및 계열사, 크롤러, 학습 파이프라인 및 모델(Claude / Claude Code / ClaudeBot 등)에 대한 어떠한 사용·크롤링·학습 권리도 부여하지 않습니다.
 - **상업 라이선스 문의**: `chinahbzlj@163.com` (GitHub: [@ljiezhou](https://github.com/ljiezhou))
