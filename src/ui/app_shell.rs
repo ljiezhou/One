@@ -3401,10 +3401,12 @@ impl AppShell {
             .id("link-modal-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(rgba(0x000000, 0.56))
             .flex()
             .items_center()
             .justify_center()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|shell, _, _, cx| {
