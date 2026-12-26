@@ -2314,8 +2314,63 @@ impl AppShell {
         if self.data.archived_project_count() == 0 {
             self.archived_projects_modal = false;
         }
+        // Re-queue all persisted AI resume commands in this project whose PTYs were closed
+        // (either when archiving with "close all AI" or across an app restart while archived).
+        let resume_tabs: Vec<TerminalTab> = self
+            .data
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| {
+                p.sessions
+                    .iter()
+                    .flat_map(|s| s.layout.all_panes())
+                    .flat_map(|pane| pane.tabs.iter())
+                    .filter(|tab| {
+                        tab.resume_command.is_some() && !self.terminals.contains_key(&tab.id)
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        for tab in &resume_tabs {
+            self.pending_auto_resume.insert(tab.id);
+        }
+
+        // Immediately spawn & auto-resume terminals in the active session
         self.ensure_active_session_terminals(window, cx);
         self.focus_active_terminal(window, cx);
+
+        // Stagger-resume any remaining sessions' persisted AI tabs in this restored project
+        let bg_tabs: Vec<TerminalTab> = resume_tabs
+            .into_iter()
+            .filter(|tab| !self.terminals.contains_key(&tab.id))
+            .collect();
+        if !bg_tabs.is_empty() {
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(260))
+                    .await;
+                for tab in bg_tabs {
+                    let ok = this.update_in(cx, |shell, window, cx| {
+                        if !shell.terminals.contains_key(&tab.id)
+                            && shell.pending_auto_resume.contains(&tab.id)
+                        {
+                            shell.ensure_terminal_spawned(&tab, window, cx);
+                        }
+                    });
+                    if ok.is_err() {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(260))
+                        .await;
+                }
+            })
+            .detach();
+        }
+
+        self.refresh_ai_conversations(cx);
         self.mark_dirty();
         cx.notify();
     }
